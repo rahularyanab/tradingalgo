@@ -23,6 +23,7 @@ REMIND_DAYS = (5, 1)                 # reminders this many days before access en
 NOTIFY_FROM, NOTIFY_UNTIL = 9, 21    # IST hours during which reminders may be sent
 REFUND_DAYS = 14                     # money-back window, from a member's FIRST payment
 REFUND_REMIND_LEFT = 2               # reminder when this many days of the window are left (day 12)
+FREE = False                         # free-only mode (no paid plans): nobody's access lapses; set by the bot at start
 
 
 def _dt(s: Optional[str]) -> Optional[datetime]:
@@ -49,7 +50,7 @@ def status(sub: dict, now: datetime, is_owner: bool = False) -> str:
         return "owner"
     end = access_until(sub)
     if end is None or now >= end:
-        return "expired"
+        return "trial" if FREE else "expired"
     paid = _dt(sub.get("paid_until"))
     return "paid" if paid and now < paid else "trial"
 
@@ -110,7 +111,7 @@ def record_refund(sub: dict, now: datetime, amount: Optional[float], by: str) ->
 
 def due_refund_reminder(sub: dict, now: datetime) -> bool:
     """True once, when the refund window has REFUND_REMIND_LEFT days or less left (daytime only)."""
-    if refund_state(sub, now) != "open" or sub.get("refund_reminded") or sub.get("blocked"):
+    if FREE or refund_state(sub, now) != "open" or sub.get("refund_reminded") or sub.get("blocked"):
         return False
     if not (NOTIFY_FROM <= now.hour < NOTIFY_UNTIL):
         return False
@@ -155,7 +156,7 @@ def find(subs: dict, who: str) -> list:
 def due_notice(sub: dict, now: datetime, is_owner: bool = False) -> Optional[int]:
     """Which notice is due now, if any: 5 or 1 (days before the end) or 0 (just expired).
     Marks it sent. Never during the night, never twice for the same end date."""
-    if is_owner or sub.get("blocked") or sub.get("revoked"):
+    if FREE or is_owner or sub.get("blocked") or sub.get("revoked"):
         return None
     if not (NOTIFY_FROM <= now.hour < NOTIFY_UNTIL):
         return None

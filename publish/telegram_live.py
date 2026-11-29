@@ -84,6 +84,17 @@ COMMANDS = [
     {"command": "help", "description": "What this bot does"},
 ]
 
+PAID_ONLY_COMMANDS = {"subscribe", "refund", "invite"}
+
+
+def commands() -> list:
+    """The bot's menu: without the paid-plan commands in free-only mode."""
+    return [c for c in COMMANDS if not (A.FREE and c["command"] in PAID_ONLY_COMMANDS)]
+
+
+FREE_TEXT = ("🎁 <b>Theta Desk is free.</b> There are no paid plans right now: every trade of the algo comes to you "
+             "here, a few minutes after it happens, so you can watch it work. Nothing to buy, no tips to copy.")
+
 _lock = threading.RLock()
 
 
@@ -114,6 +125,7 @@ def load_settings() -> dict:
         trial_delay = max(0, int(get("TG_TRIAL_DM_DELAY_MIN") or 5))
     except ValueError:
         trial_delay = 5
+    A.FREE = get("TG_FREE_MODE") != "0"                     # free-only by default (Rahul, 30 Nov 2026); 0 = paid plans
     return {"token": get("TG_BOT_TOKEN"), "channel": channel, "live": get("TG_LIVE") == "1",
             "owner_id": get("TG_OWNER_ID"), "pay_contact": get("TG_PAY_CONTACT"), "delay_min": delay,
             "trial_delay_min": trial_delay}
@@ -431,7 +443,8 @@ class Publisher:
             if not text:
                 continue
             if trade and delay and status == "trial":
-                text += f"\n\n🕒 Sent {delay} min after the trade during your free month — live alerts with a subscription."
+                text += (f"\n\n🕒 Sent {delay} min after the trade." if A.FREE else
+                         f"\n\n🕒 Sent {delay} min after the trade during your free month — live alerts with a subscription.")
                 self._dm_queue.append({"due": (base + timedelta(minutes=delay)).isoformat(timespec="seconds"),
                                        "chat": chat_id, "text": text, "tag": tag})
             else:
@@ -689,8 +702,10 @@ def welcome_text(first_name: str, channel: str) -> str:
                   f"average; the worst cost ₹{abs(s['worst']):,.0f}.\n")
     return (f"👋 Welcome{', ' + html.escape(first_name) if first_name else ''}!\n\n"
             f"I send you every trade of our Nifty option-selling algo — entries, adds, bookings and exits — "
-            f"sized for you, with your P&L. During your free month they arrive 5 minutes after each trade, "
-            f"so you can watch the algo at work; subscribers get them live.\n"
+            f"sized for you, with your P&L. "
+            + ("They arrive 5 minutes after each trade, so you can watch the algo at work — free.\n" if A.FREE else
+               "During your free month they arrive 5 minutes after each trade, "
+               "so you can watch the algo at work; subscribers get them live.\n")
             + (f"The public feed is {channel}.\n" if channel else "")
             + "\n<b>Pick your size by your trading capital</b>\n"
               "• <b>₹2 lakh → Small · 1 lot</b> on every trade.\n"
@@ -717,7 +732,8 @@ def _current(st: dict) -> tuple[Optional[dict], bool]:
 
 
 def _keyboard() -> dict:
-    return {"keyboard": [[{"text": b} for b in row] for row in BUTTONS], "resize_keyboard": True, "is_persistent": True}
+    rows = BUTTONS[:-1] if A.FREE else BUTTONS             # the Subscribe / Invite row is for paid plans
+    return {"keyboard": [[{"text": b} for b in row] for row in rows], "resize_keyboard": True, "is_persistent": True}
 
 
 def ref_code(cid: str) -> str:
@@ -762,6 +778,8 @@ def access_line(sub: dict, now: datetime, is_owner: bool) -> str:
         return "👑 Owner access"
     if st == "paid":
         return f"✅ Paid access until <b>{_date(end)}</b> ({A.days_left(sub, now)} days left)"
+    if st == "trial" and A.FREE:
+        return "🎁 Free access"
     if st == "trial":
         return f"🎁 Free access until <b>{_date(end)}</b> ({A.days_left(sub, now)} days left)"
     return f"⏳ Access ended on {_date(end)}" if end else "⏳ No access"
@@ -1031,6 +1049,8 @@ def reply_for(text: str, chat_id: str, first_name: str, settings: dict, username
         return (welcome_text(first_name, channel) + "\n\n" + access_line(sub, now, is_owner), _size_buttons())
 
     A.ensure_trial(sub, now)
+    if A.FREE and cmd in ("/subscribe", "/refund", "/invite") and not is_owner:
+        return (FREE_TEXT, _keyboard())
     if cmd == "/refund":                                     # works at any time
         if is_owner:
             return ("Owner: use /refund &lt;who&gt; [amount] to record a member's refund.", _keyboard())
@@ -1161,6 +1181,8 @@ def reply_for(text: str, chat_id: str, first_name: str, settings: dict, username
 def on_callback(data: str, chat_id: str, settings: Optional[dict] = None, send=None) -> str:
     settings = settings or {}
     send = send or (lambda *a: None)
+    if A.FREE and data in ("pay:request", "refund:request"):         # buttons on older messages
+        return FREE_TEXT
     if data == "pay:request":
         subs = load_subs()
         sub = subs.get(chat_id) or {}
@@ -1283,7 +1305,7 @@ def main():
     me = tg.call("getMe")
     tg.username = (me.get("result") or {}).get("username", "")
     settings["bot_username"] = tg.username
-    tg.call("setMyCommands", commands=COMMANDS)
+    tg.call("setMyCommands", commands=commands())
     logger.info(f"Telegram live: bot @{tg.username} · channel {settings['channel'] or '(none)'} · "
                 f"{'LIVE' if settings['live'] else 'DRY RUN'}")
     stop = threading.Event()

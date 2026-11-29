@@ -499,6 +499,41 @@ check("…but 'force' with a partial amount works", "refund of ₹750 recorded" 
       and A.status(sub, CLOCK[0]) == "expired", txt)
 check("/refund is in the menu", any(c["command"] == "refund" for c in T.COMMANDS))
 
+print("free-only mode")
+tg, pub = reset("free")
+CLOCK[0] = datetime(2026, 12, 1, 9, 0, tzinfo=IST); pub.run_once(CLOCK[0])
+A.FREE = True
+try:
+    side = []
+    send = lambda cid, text, markup=None: side.append((cid, text, markup))
+    ST = {"channel": CH, "owner_id": OWNER, "delay_min": 0}
+    T.reply_for("/start", OWNER, "Rahul", ST, "", send)
+    txt, _ = T.reply_for("/start", "561", "Ekta", ST, "", send)
+    check("free: welcome says free, no free-month or subscriber wording", "watch the algo at work — free" in txt
+          and "subscribers" not in txt and "🎁 Free access" in txt and "until" not in txt.split("🎁 Free access")[1][:20], txt[-300:])
+    kb = T._keyboard()["keyboard"]
+    check("free: keyboard has no Subscribe / Invite row", len(kb) == 3 and not any("Subscribe" in b_["text"] for r in kb for b_ in r))
+    check("free: menu has no subscribe / refund / invite", not {c["command"] for c in T.commands()} & {"subscribe", "refund", "invite"}
+          and any(c["command"] == "trade" for c in T.commands()))
+    for c in ("💳 Subscribe", "/refund", "/invite"):
+        txt, _ = T.reply_for(c, "561", "Ekta", ST, "", send)
+        check(f"free: {c} explains it's free, owner not pinged", "Theta Desk is free" in txt and not side, (txt, side))
+    check("free: old inline buttons answer the same", "Theta Desk is free" in T.on_callback("pay:request", "561", ST, send)
+          and "Theta Desk is free" in T.on_callback("refund:request", "561", ST, send) and not side)
+    CLOCK[0] = datetime(2027, 2, 15, 10, 0, tzinfo=IST)            # long after the old 30-day end
+    sub = T.load_subs()["561"]
+    check("free: access never lapses", A.has_access(sub, CLOCK[0]) and A.status(sub, CLOCK[0]) == "trial")
+    pub.run_once(CLOCK[0])
+    check("free: no expiry reminders or notices", not any("ends on" in m or "ended on" in m for m in msgs(tg, "561")), msgs(tg, "561"))
+    txt, _ = T.reply_for("📈 P&L", "561", "Ekta", ST, "", send)
+    check("free: buttons keep working after day 30", "P&L at your size" in txt or "No trades recorded" in txt, txt)
+    check("free: executor API still sees no paid access", A.status(sub, CLOCK[0]) != "paid")
+    txt, _ = T.reply_for("/members", OWNER, "Rahul", ST, "", send)
+    check("free: owner commands still work", "members" in txt)
+finally:
+    A.FREE = False
+check("paid mode restored: keyboard back to 4 rows", len(T._keyboard()["keyboard"]) == 4)
+
 print("free month: trade DMs 5 min late")
 tg, pub = reset("trialdelay")
 CLOCK[0] = datetime(2026, 12, 7, 9, 0, tzinfo=IST); pub.run_once(CLOCK[0])
