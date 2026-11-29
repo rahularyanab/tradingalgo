@@ -71,6 +71,9 @@ class StrangleLegState:
     hedge_pe_strike:        Optional[int]   = None
     hedge_pe_symbol:        Optional[str]   = None
     hedge_pe_entry_premium: Optional[float] = None
+    # hedge SHARES held per side; 0 = not recorded (same as the short)
+    hedge_ce_qty:           int             = 0
+    hedge_pe_qty:           int             = 0
 
     @property
     def is_fully_closed(self):

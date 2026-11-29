@@ -1,5 +1,6 @@
 """
-Offline tests: a profit-booking partial exit must unwind the MATCHING slice of the hedge.
+Offline tests for the hedge on exits: a profit booking buys back only the sold lots and KEEPS the whole hedge; every
+close of the trade sells ALL the hedge held (which can be more than the sold lots), and nothing is ever left stranded.
 
 Run from the repo root:   python3 tests/test_profit_book_hedge.py
 Everything external is faked (Kite, Telegram, journal CSV, state file) — no real orders are
@@ -91,27 +92,30 @@ def call_trade(lots=195, hedge=True):
 HSYM = "NIFTY26O1923200CE"
 OC = lambda: oc(call={22600: 100.0, 23200: 4.0})
 
-print("\n[1] your scenario: 3 lots of short + 3 lots of hedge, book 2")
+FEED = []
+main._feed.trade_exit = lambda trade, exit_price, pnl, reason, spot: FEED.append((reason, trade.lots, pnl))
+
+print("\n[1] 3 lots of short + 3 lots of hedge, book 2: only the short is bought back")
 reset()
 t = call_trade()
 main._handle_management_decision(decision(2), t, 22580.0, None, None, None, OC(), None)
-check("BUY 130 short first, then SELL 130 hedge", ORDERS == [("BUY", "NIFTY26O1922600CE", 130), ("SELL", HSYM, 130)], str(ORDERS))
-check("1 lot (65) still tracked", t.lots == 65, str(t.lots))
+check("BUY 130 short, and NO hedge order", ORDERS == [("BUY", "NIFTY26O1922600CE", 130)], str(ORDERS))
+check("1 lot (65) still tracked, all 195 of hedge still held", t.lots == 65 and t.hedge_qty == 195, str((t.lots, t.hedge_qty)))
 r = journal()[-1] if journal() else {}
-check("journal row has the hedge exit price and hedge P&L (was blank / 0)",
-      r.get("exit_reason") == "PROFIT_BOOK" and r.get("hedge_exit_premium") not in ("", None)
-      and abs(float(r["hedge_pnl"]) - (4.0 - 6.15) * 130) < 2, str(r))
-check("net = short + hedge", abs(float(r["net_pnl"]) - (float(r["main_pnl"]) + float(r["hedge_pnl"]))) < 2, str(r))
-check("day realised P&L includes the hedge slice", abs(main._day_realised_pnl - float(r["net_pnl"])) < 2, str(main._day_realised_pnl))
+check("journal row: no hedge exit, hedge P&L 0, net = short only",
+      r.get("exit_reason") == "PROFIT_BOOK" and r.get("hedge_exit_premium") == "" and float(r["hedge_pnl"]) == 0 and float(r["net_pnl"]) == float(r["main_pnl"]), str(r))
+check("day realised P&L is what really happened", abs(main._day_realised_pnl - float(r["net_pnl"])) < 2, str(main._day_realised_pnl))
+check("public feed values a MATCHING 2-lot hedge slice", FEED and abs(FEED[-1][2] - ((149.37 - 100.0) * 130 + (4.0 - 6.15) * 130)) < 0.01, str(FEED))
 tg = [p for p in POSTS if "PROFIT BOOKED" in p]
-check("Telegram message shows the hedge and is valid markdown", len(tg) == 1 and "Hedge" in tg[0] and md_ok(tg[0]), str(tg))
+check("Telegram message says the hedge is kept, valid markdown", len(tg) == 1 and "kept (3 lots)" in tg[0] and md_ok(tg[0]), str(tg))
 
-print("\n[2] the later full exit now closes the REST of the hedge")
+print("\n[2] the later full exit sells ALL the hedge")
 ORDERS.clear()
 main._close_directional_slice(t, object(), 22560.0, OC(), t.lots, "EOD_FLATTEN", "x")
-final = sum(o[2] for o in ORDERS if o[0] == "SELL" and o[1] == HSYM)
-check("final exit sells the remaining 65 of hedge", final == 65, str(ORDERS))
-check("hedge sold over both steps == the 195 bought at entry (nothing stranded)", 130 + final == 195)
+check("BUY 65 short, then SELL all 195 of hedge", ORDERS == [("BUY", "NIFTY26O1922600CE", 65), ("SELL", HSYM, 195)], str(ORDERS))
+r = journal()[-1]
+check("journal: hedge P&L is on all 195 held", abs(float(r["hedge_pnl"]) - (4.0 - 6.15) * 195) < 2, str(r))
+check("public feed over both slices = a hedge matched to the 3 sold lots", abs(sum(f[2] for f in FEED[-2:]) - ((149.37 - 100.0) * 195 + (4.0 - 6.15) * 195)) < 0.01, str(FEED[-2:]))
 
 print("\n[3] a rejected buy-back must not touch the hedge")
 reset()
@@ -120,14 +124,14 @@ main.place_buy_order = lambda kite, sym, qty, product="NRML", price=None, exchan
 main._handle_management_decision(decision(2), t, 22580.0, None, None, None, OC(), None)
 check("no hedge SELL, lots unchanged, nothing journaled", not [o for o in ORDERS if o[0] == "SELL"] and t.lots == 195 and not journal(), str(ORDERS))
 
-print("\n[4] a rejected hedge sell → loud alert; the short side is still booked and journaled")
+print("\n[4] a rejected hedge sell on the close → loud alert; the short side is still closed and journaled")
 reset()
 t = call_trade()
 main.place_sell_order = lambda kite, sym, qty, product="NRML", price=None, exchange=None: (ORDERS.append(("SELL", sym, qty)) or NS(success=False, error="margin"))
-main._handle_management_decision(decision(2), t, 22580.0, None, None, None, OC(), None)
+main._close_directional_slice(t, object(), 22560.0, OC(), t.lots, "EOD_FLATTEN", "x")
 check("alert says the HEDGE was NOT sold, valid markdown",
       any("HEDGE" in e and "NOT sold" in e for e in ERRS) and all(md_ok("⚠️ *Bot Error*\n`" + e + "`") for e in ERRS), str(ERRS))
-check("lots 195→65 and hedge P&L recorded as 0", t.lots == 65 and journal() and float(journal()[-1]["hedge_pnl"]) == 0, str(journal()))
+check("trade closed and hedge P&L recorded as 0", main.monitor.trade is None and journal() and float(journal()[-1]["hedge_pnl"]) == 0, str(journal()))
 
 print("\n[5] a trade with no hedge behaves exactly as before")
 reset()
@@ -142,7 +146,7 @@ pt = main.TradeState(action="PUT_SELL", strike=22400, symbol="NIFTY26O1922400PE"
                      hedge_symbol="NIFTY26O1921700PE", hedge_strike=21700, hedge_entry_premium=6.0)
 main.monitor.set_trade(pt)
 main._handle_management_decision(decision(2), pt, 22600.0, None, None, None, oc(put={22400: 60.0, 21700: 4.5}), None)
-check("BUY 130 PE short, then SELL 130 PE hedge", ORDERS == [("BUY", "NIFTY26O1922400PE", 130), ("SELL", "NIFTY26O1921700PE", 130)], str(ORDERS))
+check("BUY 130 PE short, PE hedge kept", ORDERS == [("BUY", "NIFTY26O1922400PE", 130)] and pt.hedge_qty == 195, str(ORDERS))
 
 print("\n[7] STRANGLE: both legs' hedges")
 reset()
@@ -156,11 +160,9 @@ LEGS = lambda: main.StrangleLegState(
 OCS = lambda: oc(call={22600: 70.0, 23200: 4.0}, put={22300: 60.0, 21700: 4.5})
 main.monitor.set_trade(st); main.strangle_legs = LEGS()
 main._handle_management_decision(decision(2), st, 22450.0, None, None, None, OCS(), None)
-check("both shorts bought back first, then BOTH hedges sold, 130 each",
-      [o[0] for o in ORDERS] == ["BUY", "BUY", "SELL", "SELL"]
-      and {o[1] for o in ORDERS if o[0] == "SELL"} == {"NIFTY26O1923200CE", "NIFTY26O1921700PE"}
-      and all(o[2] == 130 for o in ORDERS), str(ORDERS))
-check("65 shares still running; journal carries the hedge P&L", st.lots == 65 and journal() and float(journal()[-1]["hedge_pnl"]) != 0, str(journal()))
+check("both shorts bought back, NO hedge orders", [o[0] for o in ORDERS] == ["BUY", "BUY"] and all(o[2] == 130 for o in ORDERS), str(ORDERS))
+check("65 shares still running; hedges untouched in the journal; feed values matching slices", st.lots == 65 and float(journal()[-1]["hedge_pnl"]) == 0
+      and abs(FEED[-1][2] - ((100 - 70) * 130 + (90 - 60) * 130 + (4.0 - 6.0) * 130 + (4.5 - 6.0) * 130)) < 0.01, str((FEED[-1], journal()[-1])))
 
 print("\n[8] strangle with one buy-back rejected → no hedge orders at all")
 reset()
@@ -231,6 +233,106 @@ t = call_trade()
 main._close_directional_slice(t, object(), 22560.0, chain_without_hedge, t.lots, "EOD_FLATTEN", "x")
 check("EOD with the hedge strike missing: hedge sell not lost (no quote available → alert, not silence)",
       any(HSYM in e and "NOT sold" in e for e in ERRS), str(ERRS))
+
+H = 390                                              # 6 lots of hedge bought once, only 2 lots could be sold
+
+
+def surplus():
+    reset(); FEED.clear()
+    t = call_trade(lots=130); t.hedge_qty = H
+    return t
+
+
+print("\n[14] surplus hedge (6 held, 2 sold): EVERY way of closing sells all 6")
+want = [("BUY", "NIFTY26O1922600CE", 130), ("SELL", HSYM, H)]
+t = surplus(); main._handle_management_decision(exit_decision(), t, 22580.0, None, None, None, OC(), None)
+check("signal exit", ORDERS == want and main.monitor.trade is None, str(ORDERS))
+r = journal()[-1]
+check("journal: 2 lots sold, hedge P&L on 6 lots; day total is the real one", r["lots"] == "130" and abs(float(r["hedge_pnl"]) - (4.0 - 6.15) * H) < 2 and abs(main._day_realised_pnl - float(r["net_pnl"])) < 2, str(r))
+check("public feed: hedge matched to the 2 sold lots, not 6", abs(FEED[-1][2] - ((149.37 - 100.0) * 130 + (4.0 - 6.15) * 130)) < 0.01, str(FEED))
+t = surplus(); main._check_sl_hit(object(), t, 22650.0, oc=OC())
+check("stop-loss", ORDERS == want and abs(float(journal()[-1]["hedge_pnl"]) - (4.0 - 6.15) * H) < 2, str(ORDERS))
+t = surplus(); main._close_directional_slice(t, object(), 22560.0, OC(), t.lots, "EOD_FLATTEN", "x")
+check("3:25 flatten", ORDERS == want, str(ORDERS))
+t = surplus(); main._handle_management_decision(main.ManagementDecision(action=main.REVERSE_PUT_SELL, reason="r", reasons=["r"], score=0), t, 22580.0, None, None, None, OC(), None)
+check("reversal exit", ORDERS == want and main.monitor.trade is None, str(ORDERS))
+t = surplus(); main._handle_management_decision(decision(1), t, 22580.0, None, None, None, OC(), None)
+check("profit booking: hedge stays at 6 even with 1 sold lot left", ORDERS == [("BUY", "NIFTY26O1922600CE", 65)] and t.hedge_qty == H and t.lots == 65, str(ORDERS))
+
+print("\n[15] strangle with surplus hedges")
+def strangle(lots=130):
+    reset()
+    st = main.TradeState(action="STRANGLE", strike=22600, symbol="NIFTY26O1922600CE + NIFTY26O1922300PE", entry_time=datetime.now() - timedelta(hours=1),
+                         entry_premium=190.0, entry_spot=22450.0, sl_spot_level=22650.0, sl_put=22250.0, expiry="19-Oct-2026", lots=lots)
+    main.monitor.set_trade(st); legs = LEGS(); legs.hedge_ce_qty = legs.hedge_pe_qty = H; main.strangle_legs = legs
+    return st
+sells = lambda: sorted((o[1], o[2]) for o in ORDERS if o[0] == "SELL")
+both = sorted([("NIFTY26O1923200CE", H), ("NIFTY26O1921700PE", H)])
+for label, act in (("EXIT_CE_LEG", main.EXIT_CE_LEG), ("EXIT_PE_LEG", main.EXIT_PE_LEG)):
+    st = strangle(); main._handle_management_decision(main.ManagementDecision(action=act, reason="r", reasons=["r"], score=0), st, 22450.0, None, None, None, OCS(), None)
+    side = "NIFTY26O1923200CE" if act == main.EXIT_CE_LEG else "NIFTY26O1921700PE"
+    check(f"{label}: sells that side's whole hedge only", sells() == [(side, H)], str(ORDERS))
+st = strangle(); main._handle_management_decision(exit_decision("Target hit"), st, 22450.0, None, None, None, OCS(), None)
+check("full strangle exit sells both hedges in full", sells() == both and abs(float(journal()[-1]["hedge_pnl"]) - (4.5 - 6.0) * H) < 2, str(ORDERS))
+st = strangle(); main._check_sl_hit(object(), st, 22700.0, oc=OCS())
+check("strangle stop-loss sells both hedges in full", sells() == both, str(ORDERS))
+st = strangle(); main._handle_management_decision(main.ManagementDecision(action=main.REVERSE_PUT_SELL, reason="r", reasons=["r"], score=0), st, 22450.0, None, None, None, OCS(), None)
+check("strangle reversal sells both hedges in full", sells() == both, str(ORDERS))
+
+print("\n[16] adding size buys only the hedge shortfall")
+main._paused_now = lambda: False
+add = lambda lots: main.ManagementDecision(action=main.PYRAMID_ADD, lots=lots, reason="cushioned", score=3)
+t = surplus(); main._handle_management_decision(add(4), t, 22580.0, None, None, None, OC(), None)
+check("add 4 on top of 2 with 6 held: sell 260, buy NO hedge", ORDERS == [("SELL", "NIFTY26O1922600CE", 260)] and t.lots == H and t.hedge_qty == H, str((ORDERS, t.lots, t.hedge_qty)))
+reset(); t = call_trade(lots=130); t.hedge_qty = 195
+main._handle_management_decision(add(2), t, 22580.0, None, None, None, OC(), None)
+check("add 2 on 2 with 3 held: buys just 65 more hedge, price blended", ORDERS == [("SELL", "NIFTY26O1922600CE", 130), ("BUY", HSYM, 65)] and t.hedge_qty == 260
+      and abs(t.hedge_entry_premium - (6.15 * 195 + 4.0 * 65) / 260) < 1e-6, str((ORDERS, t.hedge_qty, t.hedge_entry_premium)))
+reset(); t = call_trade(lots=130)
+main.place_buy_order = lambda *a, **k: NS(success=False, error="margin")
+main._handle_management_decision(add(2), t, 22580.0, None, None, None, OC(), None)
+check("shortfall buy refused: held count unchanged and a loud alert", t.hedge_qty == 130 and any("unhedged" in e for e in ERRS), str((t.hedge_qty, ERRS)))
+
+print("\n[17] closed by hand: only the hedge actually sold is booked, and the rest is reported")
+class HandKite:
+    def __init__(self, hedge_sold): self.hs = hedge_sold
+    def ltp(self, keys): return {k: {"last_price": 22580.0} for k in keys}
+    def orders(self):
+        now = datetime.now()
+        o = [dict(status="COMPLETE", order_timestamp=now, tradingsymbol="NIFTY26O1922600CE", transaction_type="BUY", filled_quantity=130, average_price=100.0)]
+        if self.hs:
+            o.append(dict(status="COMPLETE", order_timestamp=now, tradingsymbol=HSYM, transaction_type="SELL", filled_quantity=self.hs, average_price=4.0))
+        return o
+for sold in (H, 130, 0):
+    t = surplus()
+    left = main._journal_external_close(HandKite(sold), t, main._trade_leg_specs(t)[0])
+    r = journal()[-1]
+    check(f"hand close, {sold} of {H} hedge sold", abs(float(r["hedge_pnl"]) - ((4.0 - 6.15) * sold)) < 2 and left == ("" if sold == H else f"{HSYM} x{H - sold}"), str((left, r["hedge_pnl"])))
+
+print("\n[18] the held count survives a restart; older saved state means 'same as the short'")
+import json as _json
+t = surplus(); main._save_state()
+saved = _json.loads(main._STATE_FILE.read_text())["trade"]
+check("saved state carries hedge_qty", saved["hedge_qty"] == H, str(saved.get("hedge_qty")))
+old = call_trade(lots=130)
+check("a trade with a hedge but no recorded count = as many as the short", old.hedge_qty == 130)
+check("no hedge: count stays 0", call_trade(hedge=False).hedge_qty == 0)
+t = surplus(); main._save_state(); main.monitor.clear_trade()
+main._get_kite = lambda: NS(positions=lambda: {"net": [{"tradingsymbol": "NIFTY26O1922600CE", "quantity": -130}, {"tradingsymbol": HSYM, "quantity": H}]})
+main._restore_positions_from_kite()
+check("restored after restart with all 6 hedge lots", main.monitor.trade is not None and main.monitor.trade.hedge_qty == H and main.monitor.trade.lots == 130, str(main.monitor.trade))
+st = strangle(); main._save_state()
+sv = _json.loads(main._STATE_FILE.read_text())["strangle_legs"]
+check("strangle state carries both hedge counts", sv["hedge_ce_qty"] == H and sv["hedge_pe_qty"] == H, str(sv))
+
+st = strangle(lots=195); main.strangle_legs.hedge_ce_qty = main.strangle_legs.hedge_pe_qty = 0; main._save_state()
+_s = _json.loads(main._STATE_FILE.read_text()); _s["strangle_legs"].pop("hedge_ce_qty"); _s["strangle_legs"].pop("hedge_pe_qty"); main._STATE_FILE.write_text(_json.dumps(_s))     # as the OLD code saved it
+main.monitor.clear_trade(); main.strangle_legs = None
+main._get_kite = lambda: NS(positions=lambda: {"net": [{"tradingsymbol": s, "quantity": q} for s, q in (("NIFTY26O1922600CE", -195), ("NIFTY26O1922300PE", -195), ("NIFTY26O1923200CE", 195), ("NIFTY26O1921700PE", 195))]})
+main._restore_positions_from_kite(); st = main.monitor.trade; ORDERS.clear()
+main._handle_management_decision(decision(2), st, 22450.0, None, None, None, OCS(), None)
+main._handle_management_decision(exit_decision("Target hit"), st, 22450.0, None, None, None, OCS(), None)
+check("strangle saved by the OLD code: after a booking, the close still sells all 3 lots of each hedge", sells() == sorted([("NIFTY26O1923200CE", 195), ("NIFTY26O1921700PE", 195)]), str(ORDERS))
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

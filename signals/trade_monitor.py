@@ -43,6 +43,8 @@ class TradeState:
     hedge_symbol:          Optional[str]   = None   # far-OTM hedge bought for margin reduction
     hedge_strike:          Optional[int]   = None   # strike of hedge leg (for LTP lookup at exit)
     hedge_entry_premium:   Optional[float] = None   # price paid for hedge at entry (for P&L)
+    hedge_qty:             int             = 0      # hedge SHARES held. Can exceed `lots`: the hedge is bought once at the wanted
+                                                      # size and kept through margin step-down and profit booking, until the trade closes
     sl_put:                Optional[float] = None   # strangle put-leg SL (sl_spot_level = call-leg SL)
     peak_unrealised:       float           = 0.0    # highest unrealised profit (₹, at entry_lots) seen so far
     entry_lots:            int             = 0      # lot-size snapshot at trade open — keeps the peak
@@ -55,6 +57,8 @@ class TradeState:
     def __post_init__(self):
         if self.entry_lots == 0:
             self.entry_lots = self.lots
+        if self.hedge_symbol and self.hedge_qty == 0:       # not recorded (older saved state): as many as the short
+            self.hedge_qty = self.lots
 
 
 @dataclass

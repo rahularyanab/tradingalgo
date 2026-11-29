@@ -109,7 +109,7 @@ alerts = []
 
 class Broker:
     """A FakeAngel whose SELLs are refused (Zerodha wording) above caps[symbol] lots; fail_sells[symbol] refuses every SELL of it."""
-    def __init__(self, caps, fail_sells=(), other_error=None):
+    def __init__(self, caps, fail_sells=(), other_error=None, buy_caps=None, fail_buys=()):
         self.f = FakeAngel(); self.f.spot = walk[-1][4]
         self.caps, self.fail_sells, self.other_error, self.log, self.placed = caps, set(fail_sells), other_error, [], []     # log = every attempt, placed = accepted only
         orig = self.f.request
@@ -121,6 +121,10 @@ class Broker:
             if url.endswith("placeOrder"):
                 p = json.loads(data); s, side, n = p["tradingsymbol"], p["transactiontype"], int(p["quantity"])
                 self.log.append((s, side, n // LOT))
+                if side == "BUY" and s in (buy_caps or {}) and n > buy_caps[s] * LOT:
+                    return Resp({"status": False, "message": MARGIN_MSG, "errorcode": "AB4036", "data": None})
+                if side == "BUY" and s in fail_buys:
+                    return Resp({"status": False, "message": "gateway timeout", "errorcode": "AB1000", "data": None})
                 if side == "SELL" and s in self.fail_sells:
                     return Resp({"status": False, "message": "gateway timeout", "errorcode": "AB1000", "data": None})
                 if side == "SELL" and s in self.caps and n > self.caps[s] * LOT:
@@ -167,7 +171,7 @@ for hedged in (False, True):
     check(f"[{tag}] the trade records its real size, and will not pyramid on top of a margin-limited entry", main.monitor.trade.entry_lots == 2 * LOT and main.monitor.trade.pyramid_disabled)
     check(f"[{tag}] net short is exactly 2 lots; no failed-entry count, no alert; one 'Margin short' note", b.net(CE) == 2 and entry_guard.count() == 0 and not alerts and sum("2 of 3 lot(s)" in m for m in posts) == 1, str((b.log, alerts, posts)))
     if hedged:
-        check("[hedged] the hedge is always bought back to match: net long hedge == short lots (no orphan hedge)", -b.net(HCE) == 2, str(b.log))
+        check("[hedged] the hedge is bought ONCE for the 3 lots asked for and kept: one hedge order, 3 lots held", [x for x in b.log if x[0] == HCE] == [(HCE, "BUY", 3)] and main.monitor.trade.hedge_qty == 3 * LOT, str(b.log))
         check("[hedged] the trade carries the hedge", main.monitor.trade.hedge_symbol == HCE)
     b = Broker({CE: 1}); run(directional(3, hedged), b)
     check(f"[{tag}] only 1 lot fits: attempts 3, 2, 1 -> trade is 1 lot", [n for s, side, n in b.log if s == CE and side == "SELL"] == [3, 2, 1] and main.monitor.trade.lots == LOT and b.net(CE) == 1, str(b.log))
@@ -182,8 +186,8 @@ for hedged in (False, True):
     check(f"[{tag}] a 1-lot signal is attempted once, exactly as before", [n for s, side, n in b.log if s == CE and side == "SELL"] == [1] and entry_guard.count() == 1)
 
 b = Broker({CE: 0}, fail_sells=[HCE]); run(directional(3, True), b)
-check("hedged: if the hedge cannot be sold back (orphan!), it does NOT retry — one attempt, then the loud alert",
-      [n for s, side, n in b.log if s == CE and side == "SELL"] == [3] and any("UNWIND FAILED" in a for a in alerts) and main.monitor.trade is None, str((b.log, alerts)))
+check("hedged: nothing sells AND the hedge cannot be sold back -> still steps down, then the loud alert",
+      [n for s, side, n in b.log if s == CE and side == "SELL"] == [3, 2, 1] and any("UNWIND FAILED" in a for a in alerts) and main.monitor.trade is None and entry_guard.count() == 1, str((b.log, alerts)))
 
 print("\n[4] strangle: both legs, partial fills unwound before the retry")
 ce_p, pe_p = opt_price(BY_SYMBOL[CE], f0.spot), opt_price(BY_SYMBOL[PE], f0.spot)
@@ -229,10 +233,11 @@ for hedged in (False, True):
     b = Broker({CE: 4}); run(directional(6, hedged), b)
     check(f"[{tag}] 6 refused, 4 fit: SELL attempts [6, 4] -> a 4-lot trade, no pyramiding, one note",
           [n for s, side, n in b.log if s == CE and side == "SELL"] == [6, 4] and main.monitor.trade.lots == 4 * LOT and main.monitor.trade.pyramid_disabled
-          and b.net(CE) == 4 and entry_guard.count() == 0 and sum("4 of 6 lot(s)" in m for m in posts) == 1 and (not hedged or -b.net(HCE) == 4), str(b.log))
+          and b.net(CE) == 4 and entry_guard.count() == 0 and sum("4 of 6 lot(s)" in m for m in posts) == 1
+          and (not hedged or ([x for x in b.log if x[0] == HCE] == [(HCE, "BUY", 6)] and main.monitor.trade.hedge_qty == 6 * LOT and any("Hedge held: *6 lot(s)*" in m for m in posts))), str((b.log, posts)))
     b = Broker({CE: 2}); run(directional(6, hedged), b)
     check(f"[{tag}] only 2 fit: attempts 6, 4, 2 -> a 2-lot trade, flat hedge book", [n for s, side, n in b.log if s == CE and side == "SELL"] == [6, 4, 2]
-          and main.monitor.trade.lots == 2 * LOT and b.net(CE) == 2 and (not hedged or -b.net(HCE) == 2), str(b.log))
+          and main.monitor.trade.lots == 2 * LOT and b.net(CE) == 2 and (not hedged or ([x for x in b.log if x[0] == HCE] == [(HCE, "BUY", 6)] and main.monitor.trade.hedge_qty == 6 * LOT)), str(b.log))
     b = Broker({CE: 1}); run(directional(6, hedged), b)
     check(f"[{tag}] only 1 fits: attempts 6, 4, 2 then NO trade (floor is 2), nothing open, ONE failed entry, one alert",
           [n for s, side, n in b.log if s == CE and side == "SELL"] == [6, 4, 2] and main.monitor.trade is None and b.net(CE) == 0 and (not hedged or b.net(HCE) == 0)
@@ -245,6 +250,27 @@ check("strangle 4 lots/leg: CE fits 4 but PE only 2 -> CE unwound, retried at 2 
 b = Broker({CE: 0, PE: 0}); run(strangle4, b)
 check("strangle, nothing fits: 4 then 2, ends flat, one failed entry", main.monitor.trade is None and b.net(CE) == 0 and b.net(PE) == 0 and entry_guard.count() == 1
       and sorted({n for s, side, n in b.log if side == "SELL"}) == [2, 4], str(b.log))
+
+print("\n[6] hedge bought once: the hedge purchase itself, and strangles")
+b = Broker({CE: 9}, buy_caps={HCE: 4}); run(directional(6, True), b)
+check("hedge refused at 6 -> bought at 4, and 4 are sold", [x for x in b.log] == [(HCE, "BUY", 6), (HCE, "BUY", 4), (CE, "SELL", 4)] and main.monitor.trade.lots == 4 * LOT and main.monitor.trade.hedge_qty == 4 * LOT and main.monitor.trade.pyramid_disabled, str(b.log))
+b = Broker({CE: 9}, buy_caps={HCE: 0}); run(directional(6, True), b)
+check("hedge cannot be bought at all -> nothing is sold, one failed entry", not [x for x in b.log if x[1] == "SELL"] and main.monitor.trade is None and entry_guard.count() == 1, str(b.log))
+b = Broker({CE: 0}); run(directional(6, True), b)
+check("nothing sells: exactly one hedge buy of 6 and one sale of 6", [x for x in b.log if x[0] == HCE] == [(HCE, "BUY", 6), (HCE, "SELL", 6)] and b.net(HCE) == 0, str(b.log))
+hstrangle = FinalSignal(**{**strangle4.__dict__, "hedge_call_symbol": HCE, "hedge_call_strike": K + 700, "hedge_call_ltp": opt_price(BY_SYMBOL[HCE], f0.spot),
+                           "hedge_put_symbol": HPE, "hedge_put_strike": K - 1000, "hedge_put_ltp": opt_price(BY_SYMBOL[HPE], f0.spot)})
+hlog = lambda b: [x for x in b.log if x[0] in (HCE, HPE)]
+b = Broker({CE: 4, PE: 2}); run(hstrangle, b)
+check("strangle: both hedges bought once at 4 and kept while the legs step down to 2", hlog(b) == [(HCE, "BUY", 4), (HPE, "BUY", 4)] and main.monitor.trade.lots == 2 * LOT
+      and main.strangle_legs.hedge_ce_qty == 4 * LOT and main.strangle_legs.hedge_pe_qty == 4 * LOT and b.net(CE) == 2 and b.net(PE) == 2, str(b.log))
+b = Broker({CE: 0, PE: 0}); run(hstrangle, b)
+check("strangle, nothing sells: both hedges sold back, flat", b.net(HCE) == 0 and b.net(HPE) == 0 and b.net(CE) == 0 and main.monitor.trade is None and entry_guard.count() == 1, str(b.log))
+b = Broker({PE: 0}, fail_buys=[CE]); run(hstrangle, b)
+check("strangle: a sold leg that cannot be bought back -> hedges KEPT to cover it, no retry, loud alert", b.net(HCE) == -4 and b.net(HPE) == -4 and [x for x in b.log if x[:2] == (CE, "SELL")] == [(CE, "SELL", 4)]
+      and any("hedges KEPT" in a for a in alerts) and main.monitor.trade is None, str((b.log, alerts)))
+b = Broker({CE: 9, PE: 9}, buy_caps={HPE: 2}); run(hstrangle, b)
+check("strangle: second hedge refused at 4 -> first released, both bought at 2", main.monitor.trade.lots == 2 * LOT and b.net(HCE) == -2 and b.net(HPE) == -2, str(b.log))
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)
