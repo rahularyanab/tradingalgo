@@ -22,6 +22,9 @@ IST = xp.IST
 PASS, FAIL = [], []
 CLOCK = [datetime(2026, 11, 27, 8, 0, tzinfo=IST)]
 feed._now = lambda: CLOCK[0]                     # feed events are stamped with the simulated clock
+LEAN = (xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS)
+xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS = 10, True, True, True, True
+                                                     # the older full plan; the last section tests the lean one
 xp.DELAY_MIN = 0                                     # trade-post scenarios run in real time; section 7c tests the delay
 QUOTE_WINDOW = (xp.QUOTE_FROM, xp.QUOTE_UNTIL)
 xp.QUOTE_FROM = xp.QUOTE_UNTIL = xp.dtime(0, 0)     # off in the trade-post scenarios; section 6b turns it on
@@ -345,6 +348,52 @@ at(2026, 12, 10, 15, 40); tick()
 check("15:40 close posted", "Day closed" in SENT[-1][1])
 check("all within 280", all(xp._weight(x) <= 280 for x in texts()))
 xp.DELAY_MIN = 0
+
+# ── 7b. the lean plan (Rahul, 2026-11-29: 5–6 posts a day in all) ───────────
+print("lean plan")
+FULL = (xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS)
+xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS = LEAN
+check("defaults: cap 5, no greeting / scan / hourly, close only on no-trade days",
+      LEAN == (5, False, False, False, False), LEAN)
+xp.QUOTE_FROM, xp.QUOTE_UNTIL = QUOTE_WINDOW
+reset("lean")
+at(2026, 12, 14, 8, 50); tick()
+at(2026, 12, 14, 9, 0); tick()
+check("09:00: no greeting", SENT == [])
+at(2026, 12, 14, 9, 5); tick()
+check("09:05: the quote", len(SENT) == 1 and "— Theta Desk" in SENT[0][1])
+at(2026, 12, 14, 9, 15); scan(); tick()
+check("09:15: no scan post", len(SENT) == 1)
+at(2026, 12, 14, 10, 0); t = directional(); feed.trade_entry(t, 24300, strength="STRONG"); tick()
+check("10:00: entry posted", len(SENT) == 2 and "NEW TRADE" in SENT[1][1])
+at(2026, 12, 14, 11, 15); snapshot(0.0, t); tick()
+check("11:15: no hourly line", len(SENT) == 2)
+at(2026, 12, 14, 11, 40); feed.trade_exit(t, 70.0, 11700.0, "TARGET", 24200); tick()
+at(2026, 12, 14, 12, 0); t2 = directional(); feed.trade_entry(t2, 24300, strength="MODERATE"); tick()
+at(2026, 12, 14, 13, 0); feed.trade_exit(t2, 60.0, 9000.0, "TARGET", 24200); tick()
+check("two trades: quote + 2 entries + 2 exits = 5", len(SENT) == 5
+      and [("NEW" in x) for _, x in SENT[1:]] == [True, False, True, False], [s[1][:20] for s in SENT])
+at(2026, 12, 14, 14, 0); t3 = directional(); feed.trade_entry(t3, 24300, strength="MODERATE"); tick()
+check("a third trade is not announced (cap 5 reached)", len(SENT) == 5)
+at(2026, 12, 14, 14, 30); feed.trade_exit(t3, 60.0, 20700.0, "TARGET", 24200); tick()
+at(2026, 12, 14, 15, 35); feed.pnl_snapshot(20700.0, None, label="CLOSE"); tick()
+check("trade day: no text close (the day card is the summary)", len(SENT) == 5 and not any("Day closed" in x for x in texts()))
+cur = json.loads(xp.CURSOR.read_text())
+check("…but the day is still recorded for the month total", "2026-12-14" in cur.get("history", {}), cur.get("history"))
+reset("lean_quiet")
+at(2026, 12, 15, 9, 5); tick()
+at(2026, 12, 15, 9, 15); scan("NO_SIGNAL", 0); tick()
+at(2026, 12, 15, 15, 35); feed.pnl_snapshot(0.0, None, label="CLOSE"); tick()
+check("no-trade day: quote + 'Day closed' = 2 posts", len(SENT) == 2 and "Day closed" in SENT[1][1]
+      and "No trade today" in SENT[1][1], [s[1][:25] for s in SENT])
+reset("lean_one")
+at(2026, 12, 16, 9, 5); tick()
+at(2026, 12, 16, 10, 0); t = directional(); feed.trade_entry(t, 24300, strength="STRONG"); tick()
+at(2026, 12, 16, 11, 0); feed.trade_exit(t, 70.0, 11700.0, "TARGET", 24200); tick()
+at(2026, 12, 16, 15, 35); feed.pnl_snapshot(11700.0, None, label="CLOSE"); tick()
+check("typical one-trade day: 3 text posts (+ the card = 4)", len(SENT) == 3, [s[1][:20] for s in SENT])
+xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS = FULL
+xp.QUOTE_FROM = xp.QUOTE_UNTIL = xp.dtime(0, 0)
 
 # ── 7. credentials ────────────────────────────────────────────────────────────
 print("credentials")

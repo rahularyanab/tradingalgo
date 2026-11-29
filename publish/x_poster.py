@@ -4,17 +4,17 @@ X (Twitter) poster: reads the bot's signal outbox and posts to X on a fixed dail
 Runs as its OWN process (systemd: signal-publisher.service), never inside the trading bot:
     venv/bin/python -m publish.x_poster
 
-Daily plan (market days only — weekdays not listed in publish/nse_holidays.txt), at most
-DAILY_CAP posts:
-    09:00        greeting: follow the account to get live trades
+Daily plan (market days only — weekdays not listed in publish/nse_holidays.txt). LEAN since 2026-11-29
+(Rahul: at most 5–6 posts a day, room for his own posts), at most DAILY_CAP text posts:
     09:05        one trading-wisdom line, rotating through publish/quotes.py
-    (scan, trade, hourly and close posts go out DELAY_MIN = 5 minutes after the event — live is for subscribers)
-    09:15        first scan result (bias, levels) + "trades start at 10:00 sharp"
+    (trade and close posts go out DELAY_MIN = 5 minutes after the event — live is for subscribers)
     ~10:00 on    a post when a position OPENS and when it fully CLOSES (with its per-lot result)
-    hourly       P&L update — skipped within 30 min of a trade post, and dropped first when
-                 the cap is near
-    15:35        day closed: P&L stats (+ month so far)
+    15:35        day closed — ONLY on a day with no trade posted; on a trade day the 15:47 day card
+                 (publish/day_card.py, its own post outside the cap) is the summary, with month so far
+Typical trade day: quote + open + close + card = 4; at most 5 + card = 6.
 Pyramid adds and partial bookings get no post of their own; they count in the trade's result.
+Switched off (flags below, kept for later): the 09:00 greeting, the 09:15 scan, hourly P&L lines,
+and the text close on trade days.
 
 The cap always keeps room for (a) the day-close post and (b) the exit of every position it
 announced, so followers never see an entry without its exit or a day without its close. An
@@ -70,7 +70,11 @@ HOLIDAYS_FILE: Path = Path(__file__).with_name("nse_holidays.txt")
 ENV_FILE = Path(os.environ.get("X_ENV_FILE", str(_paths.ROOT / "x.env")))
 HANDLE = os.environ.get("X_HANDLE", "@ThetaDeskIN")
 
-DAILY_CAP = 10
+DAILY_CAP = 5              # text posts; the day card is extra (Rahul, 2026-11-29: 5–6 a day in all)
+POST_GREETING = False      # 09:00 "follow us" post
+POST_SCAN = False          # 09:15 first-scan post
+POST_HOURLY = False        # hourly P&L lines
+CLOSE_ALWAYS = False       # False: the 15:35 text close only on a day with no trade posted (the card covers the rest)
 DELAY_MIN = 5              # trade events go out this many minutes after they happen (live alerts are for subscribers).
                            # Overridden by X_DELAY_MIN in x.env; 0 = real time. Greeting and quote are never delayed.
 MODEL_LOTS = F.STANDARD                                    # STRONG 3 · MODERATE 2 · STRANGLE 1/leg (Rahul, 2026-11-26)
@@ -365,7 +369,7 @@ def _read_events() -> list:
 
 def _fresh_day(d: date) -> dict:
     return {"date": d.isoformat(), "posts": 0, "greeted": False, "quoted": False, "scanned": False, "closed": False,
-            "last_trade_post": None, "trades": []}
+            "last_trade_post": None, "trades": [], "trade_posts": 0}
 
 
 def _today(cur: dict, now: datetime) -> dict:
@@ -379,7 +383,12 @@ def _reserve(cur: dict) -> int:
     """Posts that must stay available: the day close, plus the exit of every announced open position."""
     day = cur["day"]
     open_announced = sum(1 for p in cur.get("book", {}).values() if p.get("announced"))
-    return (0 if day["closed"] else 1) + open_announced
+    return (0 if day["closed"] or not _close_wanted(day) else 1) + open_announced
+
+
+def _close_wanted(day: dict) -> bool:
+    """Is the 15:35 text close still to be posted? Always, or only on a day with no trade posted."""
+    return CLOSE_ALWAYS or not day.get("trade_posts")
 
 
 def _room(cur: dict, extra_reserved: int = 0) -> bool:
@@ -448,6 +457,7 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
             if _send(entry_text(ev, age > LATE_AFTER), cur, creds, live, poster, tag):
                 book[pid or "?"]["announced"] = True
                 day["last_trade_post"] = ts.isoformat()
+                day["trade_posts"] = day.get("trade_posts", 0) + 1
         elif today_event:
             logger.warning(f"{tag}: not announced — daily cap would not leave room for its exit and the day close")
         return
@@ -481,7 +491,7 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
         return
 
     if t == "SCAN":
-        if (today_event and not day["scanned"] and SCAN_FROM <= ts.time() < SCAN_UNTIL
+        if (POST_SCAN and today_event and not day["scanned"] and SCAN_FROM <= ts.time() < SCAN_UNTIL
                 and age < 15 * 60 and _room(cur)):
             _send(scan_text(ev), cur, creds, live, poster, tag)
             day["scanned"] = True
@@ -500,6 +510,9 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
             hist[ts.date().isoformat()] = day_total           # whole ₹, so the month = the sum of posted days
             month = ts.strftime("%Y-%m")
             month_days = [v for k, v in hist.items() if k.startswith(month)]
+            if not _close_wanted(day):
+                logger.info(f"{tag}: trade day — no text close, the day card is the summary")
+                return
             try:
                 _send(close_text(ev, day["trades"], day_total, sum(month_days), len(month_days)),
                       cur, creds, live, poster, tag)
@@ -508,7 +521,7 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
                 raise
             return
         # hourly
-        if age > SNAPSHOT_MAX_AGE:
+        if not POST_HOURLY or age > SNAPSHOT_MAX_AGE:
             return
         if not ev.get("position_open") and not ev.get("trades_closed_today"):
             return                                            # nothing traded yet: the 9:15 post said 10:00
@@ -538,7 +551,7 @@ def run_once(creds: dict, live: bool, poster=post_to_x, now: Optional[datetime] 
     day = _today(cur, now)
     before = day["posts"]
     try:
-        if (not day["greeted"] and is_market_day(now.date(), holidays)
+        if (POST_GREETING and not day["greeted"] and is_market_day(now.date(), holidays)
                 and GREETING_FROM <= now.time() < GREETING_UNTIL):
             _send(greeting_text(now.date()), cur, creds, live, poster, "greeting")
             day["greeted"] = True

@@ -209,11 +209,27 @@ def render(d: dict, day: date) -> bytes:
     return buf.getvalue()
 
 
+def month_so_far(day: date) -> Optional[tuple]:
+    """(₹ total, days) for the month up to this day, from the X poster's day history (it records each
+    day at the 15:35 close, before this card). None if today isn't recorded yet."""
+    try:
+        hist = json.loads(X.CURSOR.read_text()).get("history", {})
+    except (FileNotFoundError, ValueError):
+        return None
+    if day.isoformat() not in hist:
+        return None
+    vals = [v for k, v in hist.items() if k.startswith(day.strftime("%Y-%m")) and k <= day.isoformat()]
+    return sum(vals), len(vals)
+
+
 def caption(d: dict, day: date) -> str:
     n = len(d["trades"])
+    m = month_so_far(day)
+    month = f"{day:%b} so far: {_rs(m[0])} ({m[1]} day{'s' if m[1] != 1 else ''})\n" if m else ""
     return X._fit(f"📊 Day report — {day:%a %-d %b}\n"
                   f"P&L {_rs(d['pnl'])} on the 3/2/1 plan · {n} trade{'s' if n != 1 else ''}\n"
-                  f"Return on margin {_pct(d['ret_margin'])} · on ₹5L capital {_pct(d['ret_capital'])}\n{HASHTAGS}")
+                  f"Return on margin {_pct(d['ret_margin'])} · on ₹5L capital {_pct(d['ret_capital'])}\n"
+                  f"{month}{HASHTAGS}")
 
 
 # ── posting ──────────────────────────────────────────────────────────────────

@@ -70,6 +70,16 @@ check("renders a 1200×675 PNG", im.size == (1200, 675) and png[:4] == b"\x89PNG
 cap = DC.caption(d, date(2026, 11, 26))
 check("caption: P&L, returns, hashtags, no links, fits X", "+₹11,612" in cap and "Return on margin +4.84%" in cap
       and cap.endswith(DC.HASHTAGS) and "http" not in cap and X._weight(cap) <= 280, cap)
+X.CURSOR = TMP / "x_cursor.json"
+check("no X day history yet → caption has no month line", "so far" not in cap)
+X.CURSOR.write_text(json.dumps({"history": {"2026-10-30": 9999, "2026-11-24": 5000, "2026-11-25": -2388, "2026-11-26": 11612,
+                                            "2026-11-27": 777}}))
+cap = DC.caption(d, date(2026, 11, 26))
+check("month so far from X's day history: this month, up to today", "Nov so far: +₹14,224 (3 days)" in cap
+      and cap.endswith(DC.HASHTAGS) and X._weight(cap) <= 280, cap)
+X.CURSOR.write_text(json.dumps({"history": {"2026-11-24": 5000}}))
+check("today not recorded yet → no month line", "so far" not in DC.caption(d, date(2026, 11, 26)))
+X.CURSOR.unlink()
 d0 = DC.build(DC.day_events("2026-11-26"), lambda pos, lots: (_ for _ in ()).throw(RuntimeError("no token")))
 check("Zerodha margin unavailable → card still built, margin shown as —", d0["margin_peak"] is None and d0["ret_margin"] is None
       and DC._inr(None) == "—")
