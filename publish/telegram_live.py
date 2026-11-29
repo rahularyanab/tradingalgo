@@ -128,7 +128,8 @@ def load_settings() -> dict:
     A.FREE = get("TG_FREE_MODE") != "0"                     # free-only by default (Rahul, 30 Nov 2026); 0 = paid plans
     return {"token": get("TG_BOT_TOKEN"), "channel": channel, "live": get("TG_LIVE") == "1",
             "owner_id": get("TG_OWNER_ID"), "pay_contact": get("TG_PAY_CONTACT"), "delay_min": delay,
-            "trial_delay_min": trial_delay}
+            "trial_delay_min": trial_delay,
+            "bot_on": get("TG_BOT_ENABLED") != "0"}              # 0 = bot off: channel only, no DMs or replies
 
 
 # ── Telegram API ─────────────────────────────────────────────────────────────
@@ -419,7 +420,7 @@ class Publisher:
             item = q[0]
             try:
                 self._out(self.settings["channel"], item["text"], item["tag"], required=True,
-                          markup=bot_button(self.tg.username if self.tg else ""))
+                          markup=bot_button(self.tg.username if self.tg else "") if self.settings.get("bot_on", True) else None)
             except _Retry:
                 return                                       # keep it; retried next loop, order kept
             q.pop(0)
@@ -428,6 +429,8 @@ class Publisher:
     def _dms(self, build, tag: str, ev: Optional[dict] = None, trade: bool = False) -> None:
         """Personal messages. Paid members and the owner get trade messages live; free-month members get them
         `trial_delay_min` later (they watch the algo, they don't copy it)."""
+        if not self.settings.get("bot_on", True):
+            return                                           # bot switched off: the channel only
         now = X.now_ist()
         owner = str(self.settings.get("owner_id") or "")
         delay = self.settings.get("trial_delay_min", 5)
@@ -452,6 +455,8 @@ class Publisher:
 
     def flush_dms(self, st: dict, now: datetime) -> None:
         q = st.setdefault("dm_queue", [])
+        if not self.settings.get("bot_on", True):
+            q.clear()                                        # bot switched off: drop queued DMs
         while q and datetime.fromisoformat(q[0]["due"]) <= now:
             item = q.pop(0)
             sub = load_subs().get(item["chat"]) or {}
@@ -461,6 +466,8 @@ class Publisher:
 
     def notices(self, now: datetime) -> None:
         """Reminders 5 and 1 days before access ends, and a notice when it ends."""
+        if not self.settings.get("bot_on", True):
+            return
         owner = str(self.settings.get("owner_id") or "")
         subs = load_subs()
         changed = False
@@ -1321,11 +1328,15 @@ def main():
     me = tg.call("getMe")
     tg.username = (me.get("result") or {}).get("username", "")
     settings["bot_username"] = tg.username
-    tg.call("setMyCommands", commands=commands())
-    logger.info(f"Telegram live: bot @{tg.username} · channel {settings['channel'] or '(none)'} · "
-                f"{'LIVE' if settings['live'] else 'DRY RUN'}")
+    if settings["bot_on"]:
+        tg.call("setMyCommands", commands=commands())
+    else:
+        tg.call("deleteMyCommands")                          # bot off: no menu, no replies, no DMs
+    logger.info(f"Telegram live: bot @{tg.username} {'ON' if settings['bot_on'] else 'OFF (channel only)'} · "
+                f"channel {settings['channel'] or '(none)'} · {'LIVE' if settings['live'] else 'DRY RUN'}")
     stop = threading.Event()
-    threading.Thread(target=bot_loop, args=(tg, settings, stop), daemon=True).start()
+    if settings["bot_on"]:
+        threading.Thread(target=bot_loop, args=(tg, settings, stop), daemon=True).start()
     pub = Publisher(tg, settings)
     while True:
         try:

@@ -537,6 +537,28 @@ finally:
     A.FREE = False
 check("paid mode restored: keyboard back to 4 rows", len(T._keyboard()["keyboard"]) == 4)
 
+print("bot switched off: channel only, live")
+tg, pub = reset("botoff")
+CLOCK[0] = datetime(2026, 12, 3, 9, 0, tzinfo=IST); pub.run_once(CLOCK[0])
+T.reply_for("/start", OWNER, "Rahul", {"owner_id": OWNER})
+T.reply_for("/start", "591", "Member", {"owner_id": OWNER})
+pub.settings["bot_on"] = False
+pub.settings["trial_delay_min"] = 5
+CLOCK[0] = datetime(2026, 12, 3, 10, 0, tzinfo=IST)
+t = call_sell(2); feed.trade_entry(t, 25900, strength="STRONG"); pub.run_once(CLOCK[0])
+ch = [m for m in tg.sent if m[1] == CH and "NEW TRADE" in m[2]]
+check("bot off: entry reaches the channel at once (delay 0)", len(ch) == 1 and "Posted" not in ch[0][2], ch)
+check("…without the open-the-bot button", ch and ch[0][3] is None, ch[0][3] if ch else None)
+check("bot off: no DMs to members or owner", not msgs(tg, "591") and not msgs(tg, OWNER))
+CLOCK[0] = datetime(2026, 12, 3, 10, 10, tzinfo=IST); pub.run_once(CLOCK[0])
+check("bot off: nothing queued for later either", not msgs(tg, "591") and json.loads(T.STATE.read_text())["dm_queue"] == [])
+CLOCK[0] = datetime(2026, 12, 3, 11, 0, tzinfo=IST); feed.trade_exit(t, 90.0, 5850.0, "TARGET", 25850); pub.run_once(CLOCK[0])
+check("bot off: exit live on the channel too", any("TRADE CLOSED" in m[2] for m in tg.sent if m[1] == CH))
+check("load_settings: TG_BOT_ENABLED=0 turns the bot off, default on",
+      (lambda: (os.environ.__setitem__("TG_BOT_ENABLED", "0"), T.load_settings()["bot_on"])[1])() is False
+      and (lambda: (os.environ.__setitem__("TG_BOT_ENABLED", ""), T.load_settings()["bot_on"])[1])() is True)
+A.FREE = False                                   # load_settings also sets free mode; later sections test paid mode
+
 print("free month: trade DMs 5 min late")
 tg, pub = reset("trialdelay")
 CLOCK[0] = datetime(2026, 12, 7, 9, 0, tzinfo=IST); pub.run_once(CLOCK[0])
