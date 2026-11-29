@@ -700,12 +700,25 @@ def welcome_text(first_name: str, channel: str) -> str:
     if s:
         record = (f"Our record over {s['trades']} trades: a losing trade cost ₹{abs(s['avg_loss']):,.0f} per lot on "
                   f"average; the worst cost ₹{abs(s['worst']):,.0f}.\n")
+    if A.FREE:                                               # a public trading journal: no plans, no capital advice
+        return (f"👋 Welcome{', ' + html.escape(first_name) if first_name else ''}!\n\n"
+                f"This is the public trading journal of our Nifty option-selling algo. I send you every trade — "
+                f"entries, adds, bookings and exits — 5 minutes after it happens, with the P&L at the size you pick. "
+                f"It's free.\n"
+                + (f"The public feed is {channel}.\n" if channel else "")
+                + "\n<b>Pick a size for your P&L view</b>\n"
+                  "• <b>Small · 1 lot</b> on every trade\n"
+                  "• <b>Standard · 3/2/1</b>: 3 lots on strong signals, 2 on moderate, 1 per leg on strangles\n\n"
+                + record
+                + (f"📊 Every trade, wins and losses: {record_url()}\n" if record_url() else "")
+                + "\nUse the buttons below any time for the open trade, margin, charges and P&L.\n\n"
+                  "<i>A trading journal, not a tip service. Not SEBI registered. Not investment advice. "
+                  "Past results don't guarantee future ones.</i>")
     return (f"👋 Welcome{', ' + html.escape(first_name) if first_name else ''}!\n\n"
             f"I send you every trade of our Nifty option-selling algo — entries, adds, bookings and exits — "
             f"sized for you, with your P&L. "
-            + ("They arrive 5 minutes after each trade, so you can watch the algo at work — free.\n" if A.FREE else
-               "During your free month they arrive 5 minutes after each trade, "
-               "so you can watch the algo at work; subscribers get them live.\n")
+            + "During your free month they arrive 5 minutes after each trade, "
+              "so you can watch the algo at work; subscribers get them live.\n"
             + (f"The public feed is {channel}.\n" if channel else "")
             + "\n<b>Pick your size by your trading capital</b>\n"
               "• <b>₹2 lakh → Small · 1 lot</b> on every trade.\n"
@@ -1004,6 +1017,9 @@ def owner_command(cmd: str, args: list, subs: dict, now: datetime, settings: dic
 
 
 def _size_buttons() -> dict:
+    if A.FREE:                                               # no capital guidance in the free journal
+        return {"inline_keyboard": [[{"text": "Small · 1 lot", "callback_data": "plan:small"}],
+                                    [{"text": "Standard · 3/2/1", "callback_data": "plan:standard"}]]}
     return {"inline_keyboard": [[{"text": "Small · 1 lot  (₹2 lakh capital)", "callback_data": "plan:small"}],
                                 [{"text": "Standard · 3/2/1  (₹5 lakh capital)", "callback_data": "plan:standard"}]]}
 

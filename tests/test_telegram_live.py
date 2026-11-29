@@ -509,8 +509,11 @@ try:
     ST = {"channel": CH, "owner_id": OWNER, "delay_min": 0}
     T.reply_for("/start", OWNER, "Rahul", ST, "", send)
     txt, _ = T.reply_for("/start", "561", "Ekta", ST, "", send)
-    check("free: welcome says free, no free-month or subscriber wording", "watch the algo at work — free" in txt
-          and "subscribers" not in txt and "🎁 Free access" in txt and "until" not in txt.split("🎁 Free access")[1][:20], txt[-300:])
+    check("free: welcome is a trading journal, free, no plan or capital advice", "public trading journal" in txt
+          and "It's free" in txt and "Not SEBI registered" in txt and "🎁 Free access" in txt
+          and not any(w in txt for w in ("subscri", "paid plan", "lakh", "free month", "1% of capital")), txt)
+    sb = T._size_buttons()["inline_keyboard"]
+    check("free: size buttons have no capital labels", [r[0]["text"] for r in sb] == ["Small · 1 lot", "Standard · 3/2/1"])
     kb = T._keyboard()["keyboard"]
     check("free: keyboard has no Subscribe / Invite row", len(kb) == 3 and not any("Subscribe" in b_["text"] for r in kb for b_ in r))
     check("free: menu has no subscribe / refund / invite", not {c["command"] for c in T.commands()} & {"subscribe", "refund", "invite"}
