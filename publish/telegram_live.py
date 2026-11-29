@@ -73,7 +73,7 @@ BUTTON_CMD = {"🎁 Invite friends": "/invite", "💳 Subscribe": "/subscribe", 
 COMMANDS = [
     {"command": "start", "description": "Start: pick your lot size and get trade alerts"},
     {"command": "subscribe", "description": "Subscribe or renew — we'll message you payment details"},
-    {"command": "refund", "description": "Not happy? Full refund within 14 days of your first payment"},
+    {"command": "refund", "description": "Not happy? Your subscription fee back within 14 days of your first payment"},
     {"command": "invite", "description": "Your invite link — a free month for every friend who subscribes"},
     {"command": "trade", "description": "Open trade at your size, with stop-loss"},
     {"command": "margin", "description": "Margin needed for the trade at your size"},
@@ -740,6 +740,9 @@ def _date(d: datetime) -> str:
     return d.astimezone(X.IST).strftime("%-d %b %Y")
 
 
+REFUND_TERMS = "<i>Covers your subscription fee only — profits and losses in your own trading account stay yours. One refund per person.</i>"
+
+
 def refund_button() -> dict:
     return {"inline_keyboard": [[{"text": "↩️ Request refund", "callback_data": "refund:request"}]]}
 
@@ -748,7 +751,8 @@ def refund_reminder_text(sub: dict) -> str:
     until = datetime.fromisoformat(sub["refund_until"])
     return (f"↩️ <b>Your money-back window closes on {_date(until)}.</b>\n"
             f"Happy with Theta Desk? Nothing to do — your subscription simply carries on.\n"
-            f"Not happy? Tap <b>Request refund</b> before then for a full refund. No questions asked.")
+            f"Not happy? Tap <b>Request refund</b> before then and get your full subscription fee back. "
+            f"No questions asked.\n{REFUND_TERMS}")
 
 
 def access_line(sub: dict, now: datetime, is_owner: bool) -> str:
@@ -878,7 +882,7 @@ def owner_command(cmd: str, args: list, subs: dict, now: datetime, settings: dic
         window = ""
         if A.refund_state(sub, now) == "open" and len([p for p in sub["payments"] if p.get("type", "pay") == "pay"]) == 1:
             window = (f"\n\n↩️ <b>Money-back promise:</b> not happy? Send /refund by "
-                      f"<b>{_date(datetime.fromisoformat(sub['refund_until']))}</b> for a full refund. No questions asked.")
+                      f"<b>{_date(datetime.fromisoformat(sub['refund_until']))}</b> for your full subscription fee back. No questions asked.\n{REFUND_TERMS}")
         send(cid, f"✅ Payment received — thank you!\nLive trade alerts are on until <b>{_date(end)}</b>." + window, _keyboard())
         return (f"✅ {name}: paid {months} month{'s' if months != 1 else ''}" + (f" (₹{amount:,.0f})" if amount else "")
                 + f" → access until {_date(end)}. They've been told." + bonus)
@@ -918,7 +922,7 @@ def owner_command(cmd: str, args: list, subs: dict, now: datetime, settings: dic
         save_subs(subs)
         end = A.access_until(sub)
         free = A.status(sub, now) == "trial"
-        send(cid, (f"↩️ <b>Your refund of ₹{amt:,.0f} is approved.</b> It will reach you shortly.\n"
+        send(cid, (f"↩️ <b>Your subscription fee refund of ₹{amt:,.0f} is approved.</b> It will reach you shortly.\n"
                    + ("Your paid access has ended" + (f"; your free days continue until <b>{_date(end)}</b>." if free else ".")
                       ) + "\nThank you for trying Theta Desk."), _keyboard() if free else None)
         auto = " Auto-trading stops taking new trades now (exits still go through)." if sub.get("exec_key_sha256") else ""
@@ -1183,8 +1187,8 @@ def on_callback(data: str, chat_id: str, settings: Optional[dict] = None, send=N
         if state == "used":
             return "↩️ Your refund has already been processed. Thank you for trying Theta Desk."
         if state == "none":
-            return ("↩️ The money-back promise starts with your first payment: a full refund within "
-                    f"{A.REFUND_DAYS} days if you're not happy. You haven't paid yet, so there's nothing to refund.")
+            return ("↩️ The money-back promise starts with your first payment: your full subscription fee back "
+                    f"within {A.REFUND_DAYS} days if you're not happy (fee only, not trading losses). You haven't paid yet, so there's nothing to refund.")
         until = datetime.fromisoformat(sub["refund_until"])
         if state == "closed":
             return (f"↩️ Your {A.REFUND_DAYS}-day money-back window closed on {_date(until)}. "
@@ -1202,7 +1206,8 @@ def on_callback(data: str, chat_id: str, settings: Optional[dict] = None, send=N
         if chat_id in subs:
             save_subs(subs)
         return (("↩️ <b>Refund requested.</b> No questions asked — " if first else "↩️ We have your request. ")
-                + "you'll get a message here when it's approved and on its way. Your access continues until then.")
+                + f"your subscription fee (₹{A.refundable_amount(sub):,.0f}) comes back to you. You'll get a message "
+                + "here when it's approved and on its way. Your access continues until then.")
     if data in ("fleet:call", "fleet:live"):
         subs = load_subs()
         sub = subs.get(chat_id) or {}

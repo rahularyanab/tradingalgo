@@ -443,7 +443,8 @@ txt, _ = T.reply_for("/paid 551 1 1999", OWNER, "Rahul", ST, "", send)
 sub = T.load_subs()["551"]
 check("first payment opens a 14-day window", sub.get("refund_until") == "2026-12-24T11:00:00+05:30", sub.get("refund_until"))
 check("…and the member is told about the money-back promise", side[-1][0] == "551" and "Money-back promise" in side[-1][1]
-      and "24 Dec 2026" in side[-1][1], side[-1][1])
+      and "24 Dec 2026" in side[-1][1] and "subscription fee only" in side[-1][1]
+      and "One refund per person" in side[-1][1], side[-1][1])
 T.reply_for("/paid 551 1 1999", OWNER, "Rahul", ST, "", send)
 check("a second payment doesn't move the window or repeat the promise",
       T.load_subs()["551"]["refund_until"] == "2026-12-24T11:00:00+05:30" and "Money-back" not in side[-1][1])
@@ -454,12 +455,14 @@ check("no reminder at night", not any("money-back window" in m for m in msgs(tg,
 CLOCK[0] = datetime(2026, 12, 22, 10, 0, tzinfo=IST); pub.run_once(CLOCK[0])
 rem = [m for m in tg.sent if m[1] == "551" and "money-back window closes on 24 Dec 2026" in m[2]]
 check("day 12: one reminder with a Request refund button", len(rem) == 1 and rem[0][3] == T.refund_button(), rem)
+check("…stating the terms: fee only, one per person", rem and "full subscription fee back" in rem[0][2]
+      and "profits and losses in your own trading account stay yours" in rem[0][2], rem)
 pub.run_once(CLOCK[0]); CLOCK[0] = datetime(2026, 12, 23, 10, 0, tzinfo=IST); pub.run_once(CLOCK[0])
 check("…sent only once", len([m for m in tg.sent if m[1] == "551" and "money-back window" in m[2]]) == 1)
 check("never-paid members get no refund reminder", not any("money-back" in m for m in msgs(tg, "552")))
 side.clear()
 ans = T.on_callback("refund:request", "551", ST, send)
-check("member taps Request refund → owner gets a ready command", "Refund requested" in ans and side[-1][0] == OWNER
+check("member taps Request refund → owner gets a ready command", "Refund requested" in ans and "subscription fee (₹3,998)" in ans and side[-1][0] == OWNER
       and "/refund 551" in side[-1][1] and "paid ₹3,998" in side[-1][1] and "Meera" in side[-1][1], (ans, side[-1:]))
 check("access continues until approved", A.status(T.load_subs()["551"], CLOCK[0]) == "paid")
 txt, _ = T.reply_for("/members", OWNER, "Rahul", ST, "", send)
