@@ -21,6 +21,8 @@ TRIAL_DAYS = 30
 MONTH_DAYS = 30
 REMIND_DAYS = (5, 1)                 # reminders this many days before access ends
 NOTIFY_FROM, NOTIFY_UNTIL = 9, 21    # IST hours during which reminders may be sent
+REFUND_DAYS = 14                     # money-back window, from a member's FIRST payment
+REFUND_REMIND_LEFT = 2               # reminder when this many days of the window are left (day 12)
 
 
 def _dt(s: Optional[str]) -> Optional[datetime]:
@@ -69,9 +71,54 @@ def add_paid(sub: dict, now: datetime, months: int, amount: Optional[float], by:
     new_end = start + timedelta(days=MONTH_DAYS * months)
     sub["paid_until"] = new_end.isoformat(timespec="seconds")
     sub.pop("revoked", None)
+    first = not any(p.get("type", "pay") == "pay" for p in sub.get("payments", []))
     sub.setdefault("payments", []).append({"at": now.isoformat(timespec="seconds"), "months": months,
-                                           "amount": amount, "by": by, "until": sub["paid_until"]})
+                                           "amount": amount, "by": by, "until": sub["paid_until"], "type": "pay"})
+    if first and not sub.get("refund_used"):                 # the 14-day money-back window: first payment only
+        sub["refund_until"] = (now + timedelta(days=REFUND_DAYS)).isoformat(timespec="seconds")
     return new_end
+
+
+def refund_state(sub: dict, now: datetime) -> str:
+    """open · used · closed · none (never paid)"""
+    if sub.get("refund_used"):
+        return "used"
+    until = _dt(sub.get("refund_until"))
+    if until is None:
+        return "none"
+    return "open" if now < until else "closed"
+
+
+def refundable_amount(sub: dict) -> float:
+    """What they paid that a refund would return: every payment so far (net of earlier refunds)."""
+    return sum((p.get("amount") or 0) for p in sub.get("payments", []))
+
+
+def record_refund(sub: dict, now: datetime, amount: Optional[float], by: str) -> float:
+    """Record a refund and end PAID access now (any free days left in their first month stay).
+    Marks the member's one refund as used. Returns the amount recorded."""
+    amt = refundable_amount(sub) if amount is None else float(amount)
+    sub.setdefault("payments", []).append({"at": now.isoformat(timespec="seconds"), "type": "refund",
+                                           "amount": -amt, "by": by})
+    sub["refund_used"] = now.isoformat(timespec="seconds")
+    sub.pop("refund_until", None)
+    sub.pop("refund_requested", None)
+    if sub.get("paid_until") and _dt(sub["paid_until"]) > now:
+        sub["paid_until"] = now.isoformat(timespec="seconds")
+    return amt
+
+
+def due_refund_reminder(sub: dict, now: datetime) -> bool:
+    """True once, when the refund window has REFUND_REMIND_LEFT days or less left (daytime only)."""
+    if refund_state(sub, now) != "open" or sub.get("refund_reminded") or sub.get("blocked"):
+        return False
+    if not (NOTIFY_FROM <= now.hour < NOTIFY_UNTIL):
+        return False
+    until = _dt(sub["refund_until"]).astimezone(now.tzinfo)
+    if (until.date() - now.date()).days > REFUND_REMIND_LEFT:         # calendar days: any time on day 12
+        return False
+    sub["refund_reminded"] = now.isoformat(timespec="seconds")
+    return True
 
 
 def extend(sub: dict, now: datetime, days: int) -> datetime:

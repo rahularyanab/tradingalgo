@@ -424,6 +424,77 @@ check("counts update", "1 joined · 1 subscribed · 30 free days earned" in txt,
 txt, _ = T.reply_for("/members", OWNER, "Rahul", ST, "", send)
 check("/members shows who brought whom", "Ravi @ravi_s" in txt and "via Asha" in txt, txt)
 
+print("refund clock")
+tg, pub = reset("refund")
+CLOCK[0] = datetime(2026, 12, 1, 9, 0, tzinfo=IST); pub.run_once(CLOCK[0])
+side = []
+send = lambda cid, text, markup=None: side.append((cid, text, markup))
+ST = {"channel": CH, "owner_id": OWNER, "delay_min": 0}
+T.reply_for("/start", OWNER, "Rahul", ST, "", send)
+T.reply_for("/start", "551", "Meera", ST, "meera_p", send)
+T.reply_for("/start", "552", "Neel", ST, "", send)
+txt, _ = T.reply_for("/refund", "551", "Meera", ST, "meera_p", send)
+check("refund before paying: explained, owner not pinged", "haven't paid yet" in txt and not side, txt)
+txt, _ = T.reply_for("/refund 551", OWNER, "Rahul", ST, "", send)
+check("owner /refund on a never-paid member is refused", "never paid" in txt, txt)
+CLOCK[0] = datetime(2026, 12, 10, 11, 0, tzinfo=IST)             # pays on day 9 of the free month
+txt, _ = T.reply_for("/paid 551 1 1999", OWNER, "Rahul", ST, "", send)
+sub = T.load_subs()["551"]
+check("first payment opens a 14-day window", sub.get("refund_until") == "2026-12-24T11:00:00+05:30", sub.get("refund_until"))
+check("…and the member is told about the money-back promise", side[-1][0] == "551" and "Money-back promise" in side[-1][1]
+      and "24 Dec 2026" in side[-1][1], side[-1][1])
+T.reply_for("/paid 551 1 1999", OWNER, "Rahul", ST, "", send)
+check("a second payment doesn't move the window or repeat the promise",
+      T.load_subs()["551"]["refund_until"] == "2026-12-24T11:00:00+05:30" and "Money-back" not in side[-1][1])
+txt, _ = T.reply_for("/members", OWNER, "Rahul", ST, "", send)
+check("/members shows the open window", "refund open → 24 Dec 2026" in txt and "REQUESTED" not in txt, txt)
+CLOCK[0] = datetime(2026, 12, 21, 23, 0, tzinfo=IST); pub.run_once(CLOCK[0])
+check("no reminder at night", not any("money-back window" in m for m in msgs(tg, "551")))
+CLOCK[0] = datetime(2026, 12, 22, 10, 0, tzinfo=IST); pub.run_once(CLOCK[0])
+rem = [m for m in tg.sent if m[1] == "551" and "money-back window closes on 24 Dec 2026" in m[2]]
+check("day 12: one reminder with a Request refund button", len(rem) == 1 and rem[0][3] == T.refund_button(), rem)
+pub.run_once(CLOCK[0]); CLOCK[0] = datetime(2026, 12, 23, 10, 0, tzinfo=IST); pub.run_once(CLOCK[0])
+check("…sent only once", len([m for m in tg.sent if m[1] == "551" and "money-back window" in m[2]]) == 1)
+check("never-paid members get no refund reminder", not any("money-back" in m for m in msgs(tg, "552")))
+side.clear()
+ans = T.on_callback("refund:request", "551", ST, send)
+check("member taps Request refund → owner gets a ready command", "Refund requested" in ans and side[-1][0] == OWNER
+      and "/refund 551" in side[-1][1] and "paid ₹3,998" in side[-1][1] and "Meera" in side[-1][1], (ans, side[-1:]))
+check("access continues until approved", A.status(T.load_subs()["551"], CLOCK[0]) == "paid")
+txt, _ = T.reply_for("/members", OWNER, "Rahul", ST, "", send)
+check("/members flags the request", "(REQUESTED)" in txt, txt)
+txt, _ = T.reply_for("/refund 551 abc", OWNER, "Rahul", ST, "", send)
+check("bad amount → usage", "Usage: /refund" in txt)
+txt, _ = T.reply_for("/refund @meera_p", OWNER, "Rahul", ST, "", send)
+sub = T.load_subs()["551"]
+check("owner /refund: full amount recorded, reminder to send money", "refund of ₹3,998 recorded" in txt
+      and "Now send ₹3,998 back" in txt, txt)
+check("…member told it's approved", side[-1][0] == "551" and "refund of ₹3,998 is approved" in side[-1][1], side[-1][1])
+check("…paid access ended now, the free month's last days kept", sub["paid_until"] == CLOCK[0].isoformat(timespec="seconds")
+      and A.status(sub, CLOCK[0]) == "trial" and "free days continue until <b>31 Dec 2026</b>" in side[-1][1], side[-1][1])
+check("…ledger: two payments and one refund, net zero", [p.get("amount") for p in sub["payments"]] == [1999, 1999, -3998]
+      and A.refundable_amount(sub) == 0 and A.refund_state(sub, CLOCK[0]) == "used")
+txt, _ = T.reply_for("/refund 551", OWNER, "Rahul", ST, "", send)
+check("one refund per person", "already had their one refund" in txt, txt)
+ans = T.on_callback("refund:request", "551", ST, send)
+check("member asking again: already processed", "already been processed" in ans)
+T.reply_for("/paid 551 1 1999", OWNER, "Rahul", ST, "", send)
+check("paying again later: no new window", "refund_until" not in T.load_subs()["551"] and "Money-back" not in side[-1][1])
+txt, _ = T.reply_for("/members", OWNER, "Rahul", ST, "", send)
+check("/members shows refunded", "↩️ refunded" in txt, txt)
+CLOCK[0] = datetime(2027, 1, 2, 10, 0, tzinfo=IST)
+T.reply_for("/paid 552 1 1499", OWNER, "Rahul", ST, "", send)
+CLOCK[0] = datetime(2027, 1, 17, 10, 0, tzinfo=IST)               # day 15
+ans = T.on_callback("refund:request", "552", ST, send)
+check("after 14 days: window closed, member told", "closed on 16 Jan 2027" in ans, ans)
+txt, _ = T.reply_for("/refund 552", OWNER, "Rahul", ST, "", send)
+check("owner refused after the window…", "window closed on 16 Jan 2027" in txt and "force" in txt, txt)
+txt, _ = T.reply_for("/refund 552 750 force", OWNER, "Rahul", ST, "", send)
+sub = T.load_subs()["552"]
+check("…but 'force' with a partial amount works", "refund of ₹750 recorded" in txt and sub["payments"][-1]["amount"] == -750
+      and A.status(sub, CLOCK[0]) == "expired", txt)
+check("/refund is in the menu", any(c["command"] == "refund" for c in T.COMMANDS))
+
 print("free month: trade DMs 5 min late")
 tg, pub = reset("trialdelay")
 CLOCK[0] = datetime(2026, 12, 7, 9, 0, tzinfo=IST); pub.run_once(CLOCK[0])

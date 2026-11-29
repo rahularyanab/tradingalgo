@@ -73,6 +73,7 @@ BUTTON_CMD = {"🎁 Invite friends": "/invite", "💳 Subscribe": "/subscribe", 
 COMMANDS = [
     {"command": "start", "description": "Start: pick your lot size and get trade alerts"},
     {"command": "subscribe", "description": "Subscribe or renew — we'll message you payment details"},
+    {"command": "refund", "description": "Not happy? Full refund within 14 days of your first payment"},
     {"command": "invite", "description": "Your invite link — a free month for every friend who subscribes"},
     {"command": "trade", "description": "Open trade at your size, with stop-loss"},
     {"command": "margin", "description": "Margin needed for the trade at your size"},
@@ -452,6 +453,9 @@ class Publisher:
         changed = False
         for chat_id, sub in subs.items():
             A.ensure_trial(sub, now)
+            if chat_id != owner and A.due_refund_reminder(sub, now):
+                changed = True
+                self._out(chat_id, refund_reminder_text(sub), "refund reminder", required=False, markup=refund_button())
             due = A.due_notice(sub, now, chat_id == owner)
             if due is None:
                 continue
@@ -736,6 +740,17 @@ def _date(d: datetime) -> str:
     return d.astimezone(X.IST).strftime("%-d %b %Y")
 
 
+def refund_button() -> dict:
+    return {"inline_keyboard": [[{"text": "↩️ Request refund", "callback_data": "refund:request"}]]}
+
+
+def refund_reminder_text(sub: dict) -> str:
+    until = datetime.fromisoformat(sub["refund_until"])
+    return (f"↩️ <b>Your money-back window closes on {_date(until)}.</b>\n"
+            f"Happy with Theta Desk? Nothing to do — your subscription simply carries on.\n"
+            f"Not happy? Tap <b>Request refund</b> before then for a full refund. No questions asked.")
+
+
 def access_line(sub: dict, now: datetime, is_owner: bool) -> str:
     st = A.status(sub, now, is_owner)
     end = A.access_until(sub)
@@ -769,6 +784,7 @@ OWNER_HELP = ("👑 <b>Owner commands</b>\n"
               "/paid &lt;who&gt; &lt;months&gt; [amount] — record a payment, add months\n"
               "/extend &lt;who&gt; &lt;days&gt; — add free days\n"
               "/revoke &lt;who&gt; — end access now\n"
+              "/refund &lt;who&gt; [amount] [force] — record a refund (14-day window, once each), end paid access\n"
               "/msg &lt;who&gt; &lt;text&gt; — message someone through the bot\n"
               "/key &lt;who&gt; — auto-trading key for a paid member (new key each time; 'off' removes it)\n"
               "/autotrade &lt;who&gt; zerodha|angel — start their free PAPER trial (on this server, no logins)\n"
@@ -799,6 +815,9 @@ def owner_command(cmd: str, args: list, subs: dict, now: datetime, settings: dic
                         + f" · {sub.get('plan', 'standard')} · <b>{st}</b>"
                         + (f" → {_date(end)}" if end and st != "owner" else "")
                         + (f" · paid ₹{paid:,.0f}" if paid else "")
+                        + {"open": f" · ↩️ refund open → {_date(datetime.fromisoformat(sub['refund_until']))}"
+                                   + (" (REQUESTED)" if sub.get("refund_requested") else "") if sub.get("refund_until") else "",
+                           "used": " · ↩️ refunded"}.get(A.refund_state(sub, now), "")
                         + (" · blocked bot" if sub.get("blocked") else "")
                         + (f" · via {html.escape(subs.get(sub['referred_by'], {}).get('name') or sub['referred_by'])}"
                            if sub.get("referred_by") else "")
@@ -823,7 +842,7 @@ def owner_command(cmd: str, args: list, subs: dict, now: datetime, settings: dic
                         + (f" · cap {rec['cap_lots']}" if rec.get("cap_lots") else "")
                         + (f"\n   ⚠️ {html.escape(rec['error'][:120])}" if rec.get("error") else ""))
         return "🖥 <b>Trading servers</b>\n" + "\n".join(rows)
-    if cmd not in ("/paid", "/extend", "/revoke", "/msg", "/key", "/autotrade", "/golive", "/fullsize", "/paper"):
+    if cmd not in ("/paid", "/extend", "/revoke", "/refund", "/msg", "/key", "/autotrade", "/golive", "/fullsize", "/paper"):
         return None
     if not args:
         return OWNER_HELP
@@ -856,7 +875,11 @@ def owner_command(cmd: str, args: list, subs: dict, now: datetime, settings: dic
                           f"you've got <b>{REF_DAYS} days free</b>. Your access now runs until <b>{_date(r_end)}</b>."), _keyboard())
             bonus = f" Referral: {html.escape(rsub.get('name') or ref_by)} got {REF_DAYS} free days (until {_date(r_end)})."
         save_subs(subs)
-        send(cid, f"✅ Payment received — thank you!\nLive trade alerts are on until <b>{_date(end)}</b>.", _keyboard())
+        window = ""
+        if A.refund_state(sub, now) == "open" and len([p for p in sub["payments"] if p.get("type", "pay") == "pay"]) == 1:
+            window = (f"\n\n↩️ <b>Money-back promise:</b> not happy? Send /refund by "
+                      f"<b>{_date(datetime.fromisoformat(sub['refund_until']))}</b> for a full refund. No questions asked.")
+        send(cid, f"✅ Payment received — thank you!\nLive trade alerts are on until <b>{_date(end)}</b>." + window, _keyboard())
         return (f"✅ {name}: paid {months} month{'s' if months != 1 else ''}" + (f" (₹{amount:,.0f})" if amount else "")
                 + f" → access until {_date(end)}. They've been told." + bonus)
     if cmd == "/extend":
@@ -873,6 +896,35 @@ def owner_command(cmd: str, args: list, subs: dict, now: datetime, settings: dic
         A.revoke(sub, now)
         save_subs(subs)
         return f"⛔ {name}: access ended now. (They were not messaged.)"
+    if cmd == "/refund":
+        force = any(a.lower() == "force" for a in args[1:])
+        nums = [a for a in args[1:] if a.lower() != "force"]
+        try:
+            amount = float(nums[0].replace(",", "").lstrip("₹")) if nums else None
+            assert amount is None or amount > 0
+        except (ValueError, AssertionError):
+            return "Usage: /refund &lt;who&gt; [amount] [force]"
+        state = A.refund_state(sub, now)
+        if state == "used" and not force:
+            return f"{name} has already had their one refund. Add 'force' to record another anyway."
+        if state == "none" and not force:
+            return f"{name} has never paid — nothing to refund."
+        if state == "closed" and not force:
+            return (f"{name}'s 14-day window closed on {_date(datetime.fromisoformat(sub['refund_until']))}. "
+                    f"Add 'force' to refund anyway.")
+        if amount is None and A.refundable_amount(sub) <= 0:
+            return f"No amount recorded for {name}'s payments — give it: /refund {cid} &lt;amount&gt;"
+        amt = A.record_refund(sub, now, amount, "owner")
+        save_subs(subs)
+        end = A.access_until(sub)
+        free = A.status(sub, now) == "trial"
+        send(cid, (f"↩️ <b>Your refund of ₹{amt:,.0f} is approved.</b> It will reach you shortly.\n"
+                   + ("Your paid access has ended" + (f"; your free days continue until <b>{_date(end)}</b>." if free else ".")
+                      ) + "\nThank you for trying Theta Desk."), _keyboard() if free else None)
+        auto = " Auto-trading stops taking new trades now (exits still go through)." if sub.get("exec_key_sha256") else ""
+        return (f"↩️ {name}: refund of ₹{amt:,.0f} recorded, paid access ended"
+                + (f" (free days to {_date(end)})" if free else "") + f". They've been told.{auto}\n"
+                f"<b>Now send ₹{amt:,.0f} back to them.</b>")
     if cmd == "/key":
         from publish import executor_api as EA
         if len(args) > 1 and args[1].lower() == "off":
@@ -975,6 +1027,10 @@ def reply_for(text: str, chat_id: str, first_name: str, settings: dict, username
         return (welcome_text(first_name, channel) + "\n\n" + access_line(sub, now, is_owner), _size_buttons())
 
     A.ensure_trial(sub, now)
+    if cmd == "/refund":                                     # works at any time
+        if is_owner:
+            return ("Owner: use /refund &lt;who&gt; [amount] to record a member's refund.", _keyboard())
+        return (on_callback("refund:request", chat_id, settings, send), _keyboard())
     if cmd == "/invite":                                     # works at any time, like /subscribe
         if is_owner:
             return ("You're the owner — invite links are for members.", _keyboard())
@@ -1119,6 +1175,34 @@ def on_callback(data: str, chat_id: str, settings: Optional[dict] = None, send=N
         contact = settings.get("pay_contact")
         return ("🙏 Thanks! We've got your request and will message you here shortly with payment details."
                 + (f"\nOr contact {contact}." if contact else ""))
+    if data == "refund:request":
+        subs = load_subs()
+        sub = subs.get(chat_id) or {}
+        now = X.now_ist()
+        state = A.refund_state(sub, now)
+        if state == "used":
+            return "↩️ Your refund has already been processed. Thank you for trying Theta Desk."
+        if state == "none":
+            return ("↩️ The money-back promise starts with your first payment: a full refund within "
+                    f"{A.REFUND_DAYS} days if you're not happy. You haven't paid yet, so there's nothing to refund.")
+        until = datetime.fromisoformat(sub["refund_until"])
+        if state == "closed":
+            return (f"↩️ Your {A.REFUND_DAYS}-day money-back window closed on {_date(until)}. "
+                    f"If something isn't right, reply here and we'll talk.")
+        owner = settings.get("owner_id")
+        if owner:
+            send(owner, (f"↩️ <b>Refund request</b>\n{html.escape(sub.get('name') or '?')}"
+                         + (f" @{sub['username']}" if sub.get("username") else "")
+                         + f" · <code>{chat_id}</code> · paid ₹{A.refundable_amount(sub):,.0f}"
+                         + f" · window to {_date(until)}"
+                         + (" · 🤖 auto-trading" if sub.get("exec_key_sha256") else "")
+                         + f"\nApprove: /refund {chat_id}"), None)
+        first = not sub.get("refund_requested")
+        sub["refund_requested"] = now.isoformat(timespec="seconds")
+        if chat_id in subs:
+            save_subs(subs)
+        return (("↩️ <b>Refund requested.</b> No questions asked — " if first else "↩️ We have your request. ")
+                + "you'll get a message here when it's approved and on its way. Your access continues until then.")
     if data in ("fleet:call", "fleet:live"):
         subs = load_subs()
         sub = subs.get(chat_id) or {}
