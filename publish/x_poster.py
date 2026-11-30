@@ -4,15 +4,16 @@ X (Twitter) poster: reads the bot's signal outbox and posts to X on a fixed dail
 Runs as its OWN process (systemd: signal-publisher.service), never inside the trading bot:
     venv/bin/python -m publish.x_poster
 
-Daily plan (market days only — weekdays not listed in publish/nse_holidays.txt). LEAN since 2026-11-29
-(Rahul: at most 5–6 posts a day, room for his own posts), at most DAILY_CAP text posts:
+Daily plan (market days only — weekdays not listed in publish/nse_holidays.txt). Since 2026-11-30
+(Rahul: every trade on X, up to 10 posts a day), at most DAILY_CAP text posts + the day card:
     09:05        one trading-wisdom line, rotating through publish/quotes.py
     (trade and close posts go out DELAY_MIN = 5 minutes after the event — live is for subscribers)
-    ~10:00 on    a post when a position OPENS and when it fully CLOSES (with its per-lot result)
+    ~10:00 on    a post when a position OPENS, for every ADD and partial booking, and when it fully
+                 CLOSES (with its result) — adds/partials only while the cap keeps room for exits
     15:35        day closed — ONLY on a day with no trade posted; on a trade day the 15:47 day card
                  (publish/day_card.py, its own post outside the cap) is the summary, with month so far
-Typical trade day: quote + open + close + card = 4; at most 5 + card = 6.
-Pyramid adds and partial bookings get no post of their own; they count in the trade's result.
+Typical trade day: quote + open + booking + close + card = 5; at most 9 + card = 10.
+An add or booking that leaves the model size unchanged (whole-lot rounding) gets no post.
 Switched off (flags below, kept for later): the 09:00 greeting, the 09:15 scan, hourly P&L lines,
 and the text close on trade days.
 
@@ -70,7 +71,9 @@ HOLIDAYS_FILE: Path = Path(__file__).with_name("nse_holidays.txt")
 ENV_FILE = Path(os.environ.get("X_ENV_FILE", str(_paths.ROOT / "x.env")))
 HANDLE = os.environ.get("X_HANDLE", "@ThetaDeskIN")
 
-DAILY_CAP = 5              # text posts; the day card is extra (Rahul, 2026-11-29: 5–6 a day in all)
+DAILY_CAP = 9              # text posts; + the day card = 10 a day at most (Rahul, 2026-11-30: every trade, ≤10/day)
+POST_ADDS = True           # a post for every pyramid add (when the model size changes)
+POST_PARTIALS = True       # a post for every partial booking / strangle leg closed (when the model size changes)
 POST_GREETING = False      # 09:00 "follow us" post
 POST_SCAN = False          # 09:15 first-scan post
 POST_HOURLY = False        # hourly P&L lines
@@ -241,6 +244,43 @@ def exit_text(ev: dict, result_rs: Optional[int], lots: int, late: bool) -> str:
              _reason(ev["reason"]) + (f" · {_pts(ev['points'])}" if ev.get("points") is not None else "")]
     if result_rs is not None:
         lines.append(f"Trade result: {_rs(result_rs)} ({_lots_word(lots)}{' each leg' if ev.get('structure') == 'STRANGLE' else ''})")
+    lines += [_when(ev), HASHTAGS]
+    return _fit("\n".join(lines))
+
+
+def _hedge_bit(pos: dict) -> str:
+    return " (+ hedge)" if pos.get("hedge") and pos.get("structure") != "STRANGLE" else ""
+
+
+def add_text(ev: dict, pos: dict, deltas: dict, late: bool) -> str:
+    """A pyramid add at model size: what was sold and what is open now."""
+    prices = {l["leg"]: l.get("price") for l in ev.get("legs", [])}
+    lines = [f"➕ ADDED{' (delayed)' if late else ''} — Nifty"]
+    for leg, d in deltas.items():
+        px = prices.get(leg)
+        lines.append(f"Sold {d} more lot{'s' if d != 1 else ''} {pos['legs'][leg]['strike']} {leg}"
+                     + (f" @ {_px(px)}" if px is not None else "") + _hedge_bit(pos))
+    now_open = F.size_state(pos, "standard")["open"]
+    lines.append("Now short " + " + ".join(f"{_lots_word(n)} {pos['legs'][leg]['strike']} {leg}"
+                                           for leg, n in now_open.items() if n)
+                 + (f" · avg {_px(ev['blended_entry'])}" if ev.get("blended_entry") else ""))
+    lines += [_when(ev), HASHTAGS]
+    return _fit("\n".join(lines))
+
+
+def partial_text(ev: dict, pos: dict, deltas: dict, slice_rs: Optional[int], late: bool) -> str:
+    """A partial booking or one strangle leg closed, at model size; the trade stays open."""
+    legs = [leg for leg, d in deltas.items() if d < 0]
+    px = ev.get("exit_price") if len(legs) == 1 else None
+    lines = [f"💰 {_reason(ev['reason']).upper()}{' (delayed)' if late else ''} — Nifty"]
+    for leg in legs:
+        lines.append(f"Bought back {_lots_word(-deltas[leg])} {pos['legs'][leg]['strike']} {leg}"
+                     + (f" @ {_px(px)}" if px is not None else "") + _hedge_bit(pos))
+    if slice_rs is not None:
+        lines.append(f"Booked {_rs(slice_rs)}" + (f" · {_pts(ev['points'])}" if ev.get("points") is not None else ""))
+    left = {leg: n for leg, n in F.size_state(pos, "standard")["open"].items() if n}
+    if left:
+        lines.append("Still open: " + " + ".join(f"{_lots_word(n)} {pos['legs'][leg]['strike']} {leg}" for leg, n in left.items()))
     lines += [_when(ev), HASHTAGS]
     return _fit("\n".join(lines))
 
@@ -465,15 +505,28 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
     if t == "ADD":
         pos = book.get(pid) if pid else None
         if pos and "sizes" in pos:
-            F.step(pos, ev)                                  # no post; the ledger follows the add
+            deltas = F.step(pos, ev)["standard"]["deltas"]   # the ledger follows the add
+            if POST_ADDS and today_event and pos.get("announced") and deltas:
+                if _room(cur):
+                    if _send(add_text(ev, pos, deltas, age > LATE_AFTER), cur, creds, live, poster, tag):
+                        day["last_trade_post"] = ts.isoformat()
+                else:
+                    logger.info(f"{tag}: add not posted — keeping room for exits and the day close")
         return
 
     if t == "EXIT":
         pos = book.get(pid) if pid else None
-        if pos and "sizes" in pos:
-            F.step(pos, ev)                                  # whole-lot ledger, same as Telegram
+        res = F.step(pos, ev)["standard"] if pos and "sizes" in pos else None    # whole-lot ledger, same as Telegram
         if not ev.get("position_closed"):
-            return                                           # partial booking / one strangle leg: no post
+            # partial booking / one strangle leg: posted when the model size changes and the cap has room
+            if (POST_PARTIALS and today_event and res and res["deltas"] and pos.get("announced")):
+                if _room(cur):
+                    if _send(partial_text(ev, pos, res["deltas"], round(res["slice_rs"]), age > LATE_AFTER),
+                             cur, creds, live, poster, tag):
+                        day["last_trade_post"] = ts.isoformat()
+                else:
+                    logger.info(f"{tag}: partial exit not posted — keeping room for exits and the day close")
+            return
         if pos and "sizes" in pos:
             result_rs = round(F.realised(pos, "standard"))
             lots = F.size_state(pos, "standard")["n"]

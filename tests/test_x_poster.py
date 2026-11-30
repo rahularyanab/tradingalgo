@@ -23,7 +23,9 @@ PASS, FAIL = [], []
 CLOCK = [datetime(2026, 11, 27, 8, 0, tzinfo=IST)]
 feed._now = lambda: CLOCK[0]                     # feed events are stamped with the simulated clock
 LEAN = (xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS)
+ALL_TRADES = (xp.POST_ADDS, xp.POST_PARTIALS)
 xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS = 10, True, True, True, True
+xp.POST_ADDS = xp.POST_PARTIALS = False          # sections 2–7 test the full plan's hourly lines; adds/bookings in 7c
                                                      # the older full plan; the last section tests the lean one
 xp.DELAY_MIN = 0                                     # trade-post scenarios run in real time; section 7c tests the delay
 QUOTE_WINDOW = (xp.QUOTE_FROM, xp.QUOTE_UNTIL)
@@ -349,12 +351,14 @@ check("15:40 close posted", "Day closed" in SENT[-1][1])
 check("all within 280", all(xp._weight(x) <= 280 for x in texts()))
 xp.DELAY_MIN = 0
 
-# ── 7b. the lean plan (Rahul, 2026-11-29: 5–6 posts a day in all) ───────────
-print("lean plan")
+# ── 7b. the default plan (2026-11-29 lean; 2026-11-30 every trade, ≤10 a day with the card) ──
+print("default plan")
 FULL = (xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS)
 xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS = LEAN
-check("defaults: cap 5, no greeting / scan / hourly, close only on no-trade days",
-      LEAN == (5, False, False, False, False), LEAN)
+xp.POST_ADDS, xp.POST_PARTIALS = ALL_TRADES
+check("defaults: cap 9 (+ card = 10), no greeting / scan / hourly, close only on no-trade days",
+      LEAN == (9, False, False, False, False), LEAN)
+check("defaults: adds and partial bookings are posted", ALL_TRADES == (True, True), ALL_TRADES)
 xp.QUOTE_FROM, xp.QUOTE_UNTIL = QUOTE_WINDOW
 reset("lean")
 at(2026, 12, 14, 8, 50); tick()
@@ -374,10 +378,10 @@ at(2026, 12, 14, 13, 0); feed.trade_exit(t2, 60.0, 9000.0, "TARGET", 24200); tic
 check("two trades: quote + 2 entries + 2 exits = 5", len(SENT) == 5
       and [("NEW" in x) for _, x in SENT[1:]] == [True, False, True, False], [s[1][:20] for s in SENT])
 at(2026, 12, 14, 14, 0); t3 = directional(); feed.trade_entry(t3, 24300, strength="MODERATE"); tick()
-check("a third trade is not announced (cap 5 reached)", len(SENT) == 5)
+check("a third trade is announced too (cap 9)", len(SENT) == 6 and "NEW TRADE" in SENT[5][1])
 at(2026, 12, 14, 14, 30); feed.trade_exit(t3, 60.0, 20700.0, "TARGET", 24200); tick()
 at(2026, 12, 14, 15, 35); feed.pnl_snapshot(20700.0, None, label="CLOSE"); tick()
-check("trade day: no text close (the day card is the summary)", len(SENT) == 5 and not any("Day closed" in x for x in texts()))
+check("trade day: no text close (the day card is the summary)", len(SENT) == 7 and not any("Day closed" in x for x in texts()))
 cur = json.loads(xp.CURSOR.read_text())
 check("…but the day is still recorded for the month total", "2026-12-14" in cur.get("history", {}), cur.get("history"))
 reset("lean_quiet")
@@ -392,6 +396,49 @@ at(2026, 12, 16, 10, 0); t = directional(); feed.trade_entry(t, 24300, strength=
 at(2026, 12, 16, 11, 0); feed.trade_exit(t, 70.0, 11700.0, "TARGET", 24200); tick()
 at(2026, 12, 16, 15, 35); feed.pnl_snapshot(11700.0, None, label="CLOSE"); tick()
 check("typical one-trade day: 3 text posts (+ the card = 4)", len(SENT) == 3, [s[1][:20] for s in SENT])
+
+# ── 7c. every trade on X: adds and partial bookings (Rahul, 2026-11-30) ─────
+print("every trade: adds and bookings")
+reset("every")
+at(2026, 12, 17, 9, 5); tick()
+at(2026, 12, 17, 10, 0); t = directional(6); feed.trade_entry(t, 24300, strength="STRONG"); tick()
+at(2026, 12, 17, 10, 40); t.lots = 12 * LOT; t.entry_premium = 95.0
+feed.trade_add(t, 6 * LOT, [{"leg": "CE", "strike": 24500, "price": 90.0}]); tick()
+check("add posted at model size: 3 → 6 lots", len(SENT) == 3 and "➕ ADDED" in SENT[2][1]
+      and "Sold 3 more lots 24500 CE @ ₹90.00 (+ hedge)" in SENT[2][1] and "Now short 6 lots 24500 CE" in SENT[2][1], SENT[-1])
+at(2026, 12, 17, 11, 40); feed.trade_exit(replace(t, lots=4 * LOT), 60.0, 9100.0, "PROFIT_BOOK", 24250); tick()
+check("partial booking posted: 2 of 6 model lots, ₹ scaled (9100/4 × 2)", len(SENT) == 4 and "💰 PROFIT BOOKED" in SENT[3][1]
+      and "Bought back 2 lots 24500 CE @ ₹60.00" in SENT[3][1] and "Booked +₹4,550" in SENT[3][1]
+      and "Still open: 4 lots 24500 CE" in SENT[3][1], SENT[-1])
+at(2026, 12, 17, 12, 50); t.lots = 8 * LOT; feed.trade_exit(t, 70.0, 13000.0, "SIGNAL_EXIT", 24260); tick()
+check("close: the whole trade's result at model size", len(SENT) == 5 and "TRADE CLOSED" in SENT[4][1]
+      and "Trade result: +₹11,050" in SENT[4][1], SENT[-1])
+check("owner's real lots and ₹ never posted", not any(x in s_ for s_ in texts() for x in ("12 lots", "9,100", "13,000")))
+check("all hashtagged, all within 280", all("#Nifty" in x and xp._weight(x) <= 280 for x in texts()))
+reset("every_strangle")
+at(2026, 12, 17, 8, 0); tick()
+at(2026, 12, 17, 10, 0)
+feed.trade_entry(s_, 24300, strength="STRANGLE", strangle={"ce_strike": 24600, "ce_symbol": "C", "ce_price": 45.0,
+                                                          "pe_strike": 24000, "pe_symbol": "P", "pe_price": 35.0}); tick()
+at(2026, 12, 17, 11, 0); feed.trade_exit(replace(s_, action="STRANGLE_CE", strike=24600), 70.0, -6500.0, "SL_HIT", 24660); tick()
+check("strangle: the first leg's stop-out now gets its own post", len(SENT) == 2 and "STOP-LOSS HIT" in SENT[1][1]
+      and "Bought back 1 lot 24600 CE @ ₹70.00" in SENT[1][1] and "Still open: 1 lot 24000 PE" in SENT[1][1], SENT[-1])
+at(2026, 12, 17, 15, 20); feed.trade_exit(replace(s_, action="STRANGLE_PE", strike=24000), 5.0, 7800.0, "EOD", 24640); tick()
+check("…and the close nets both legs", len(SENT) == 3 and "Trade result: +₹325 (1 lot each leg)" in SENT[2][1], SENT[-1])
+reset("every_busy")
+at(2026, 12, 18, 9, 5); tick()
+for i, hh in enumerate((10, 11, 12, 13, 14)):
+    at(2026, 12, 18, hh, 0); t = directional(6, strike=24500 + 50 * i); feed.trade_entry(t, 24300, strength="STRONG"); tick()
+    at(2026, 12, 18, hh, 20); feed.trade_exit(replace(t, lots=2 * LOT), 70.0, 3900.0, "PROFIT_BOOK", 24250); tick()
+    at(2026, 12, 18, hh, 50); t.lots = 4 * LOT; feed.trade_exit(t, 60.0, 5200.0, "TARGET", 24200); tick()
+at(2026, 12, 18, 15, 35); feed.pnl_snapshot(0.0, None, label="CLOSE"); tick()
+ts_ = texts()
+check("busy day: never more than 9 text posts", len(SENT) <= 9, len(SENT))
+check("busy day: every announced entry still has its exit",
+      sum("NEW TRADE" in x for x in ts_) == sum("TRADE CLOSED" in x for x in ts_) >= 3,
+      (sum("NEW TRADE" in x for x in ts_), sum("TRADE CLOSED" in x for x in ts_)))
+check("busy day: bookings give way first, exits never do", sum("PROFIT BOOKED" in x for x in ts_) < 5)
+
 xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS = FULL
 xp.QUOTE_FROM = xp.QUOTE_UNTIL = xp.dtime(0, 0)
 
