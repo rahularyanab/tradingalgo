@@ -68,6 +68,7 @@ from config import (
     DAY_PROFIT_ARM_PNL, DAY_PROFIT_FLOOR, PROTECTED_MAX_LOTS, PROTECTED_DELTA_EST,
     GUARD_INTERVAL_SECONDS, SETTINGS,
     LATE_ENTRY_HOUR, LATE_ENTRY_MIN, LATE_ENTRY_SIZE_FACTOR, LATE_ENTRY_LOTS,
+    LATE_RED_DAY_LOTS,
     HEDGE_COVER_WAIT_SEC, HEDGE_SELL_RETRIES, HEDGE_SELL_RETRY_SEC, HEDGE_PENDING_GIVE_UP_MIN,
 )
 from data.market_data import get_kite_client, fetch_nifty_candles, get_current_nifty_price
@@ -746,12 +747,27 @@ def _apply_late_entry_sizing(final, now: Optional[datetime] = None):
     attr = "strangle_lots" if final.action == "STRANGLE" else "lots"
     cur  = getattr(final, attr)
     new  = min(cur, LATE_ENTRY_LOTS) if LATE_ENTRY_LOTS > 0 else max(1, int(cur * LATE_ENTRY_SIZE_FACTOR))
+    red  = _late_red_day(now)
+    if red:
+        new = min(new, LATE_RED_DAY_LOTS)
     if new < cur:
         setattr(final, attr, new)
-        note = f"⏰ Late entry (after {LATE_ENTRY_HOUR:02d}:{LATE_ENTRY_MIN:02d}): sized {new} lot(s) instead of {cur}"
+        if red:
+            note = (f"🧯 Day not green by {LATE_ENTRY_HOUR:02d}:{LATE_ENTRY_MIN:02d} (booked ₹{_day_realised_pnl:,.0f}): "
+                    f"minimum size, {new} lot(s) instead of {cur} — no chasing the day back")
+        else:
+            note = f"⏰ Late entry (after {LATE_ENTRY_HOUR:02d}:{LATE_ENTRY_MIN:02d}): sized {new} lot(s) instead of {cur}"
         final.reasons.append(note)
         logger.info(note)
     return final
+
+
+def _late_red_day(now: Optional[datetime] = None) -> bool:
+    """True from LATE_ENTRY_HOUR:MIN onward when the day has booked no profit (realised P&L <= 0) and
+    LATE_RED_DAY_LOTS is on: new entries are then minimum size and may not pyramid."""
+    now = now or datetime.now()
+    return (LATE_RED_DAY_LOTS > 0 and _day_realised_pnl <= 0
+            and now.hour * 60 + now.minute >= LATE_ENTRY_HOUR * 60 + LATE_ENTRY_MIN)
 
 
 def _apply_profit_lock_sizing(final, spot: float, pyramid_disabled: bool):
@@ -2642,6 +2658,8 @@ def run_scan():
             # Late-day entries are sized down; then protected mode (day profit
             # already banked) can shrink further and switches pyramiding off.
             final = _apply_late_entry_sizing(final)
+            if _late_red_day():
+                pyramid_disabled_flag = True        # red by the cut-off: minimum size, no scaling up either
             final, pyramid_disabled_flag = _apply_profit_lock_sizing(final, spot, pyramid_disabled_flag)
 
             # Same-direction re-entry control after a SIGNAL_EXIT: cool down for a
@@ -2770,6 +2788,7 @@ def main():
     logger.info(
         f"Late-entry size cut: entries from {LATE_ENTRY_HOUR:02d}:{LATE_ENTRY_MIN:02d} are sized at "
         + (f"{LATE_ENTRY_LOTS} lot(s)" if LATE_ENTRY_LOTS > 0 else f"{int(LATE_ENTRY_SIZE_FACTOR * 100)}% (min 1 lot)")
+        + (f"; {LATE_RED_DAY_LOTS} lot(s), no pyramiding, if the day isn't green by then" if LATE_RED_DAY_LOTS > 0 else "")
     )
 
     if SETTINGS is not None:

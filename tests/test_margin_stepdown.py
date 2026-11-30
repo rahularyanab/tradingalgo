@@ -104,6 +104,8 @@ main._STATE_FILE = TMP / "main_state.json"
 # pin that rule's clock to a morning time so the results don't depend on when the test is run.
 _real_late_sizing = main._apply_late_entry_sizing
 main._apply_late_entry_sizing = lambda final, now=None: _real_late_sizing(final, now=now or datetime(2026, 10, 19, 11, 0))
+_real_red_day = main._late_red_day
+main._late_red_day = lambda now=None: _real_red_day(now or datetime(2026, 10, 19, 11, 0))
 alerts = []
 
 

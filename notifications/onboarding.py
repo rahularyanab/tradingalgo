@@ -77,7 +77,7 @@ def welcome_messages(st) -> list:
         "• Stop-loss is checked every minute.",
         f"• Daily loss limit: {_rs(z.daily_limit)}.",
         f"• Once about {_rs(z.thresholds['DAY_PROFIT_ARM_PNL'])} of profit is booked, the rest of the day uses smaller size and the day is not allowed to turn into a loss.",
-        "• New entries after 2:00 PM use half size.",
+        "• New entries after 2:00 PM use half size — and the minimum (1 lot) if the day isn't green by then.",
         "",
         "*What the alerts mean*",
         "📊 SCAN — the bot looked at the market (trade or no trade)",

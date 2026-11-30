@@ -200,6 +200,7 @@ check("sell_pending_hedges runs on the guard interval", "schedule.every(GUARD_IN
 
 print("\n[12] late entries: 2 lots after 14:00 for the owner's bot")
 check("shipped default is 2 lots", config.LATE_ENTRY_LOTS == 2 and main.LATE_ENTRY_LOTS == 2)
+main._day_realised_pnl = 1500.0          # a green day: only the plain late cut applies
 
 
 def late(action, lots, hour, minute=0):
@@ -215,6 +216,33 @@ st = userprofile.build(userprofile.parse('[broker]\nname = "zerodha"\n[capital]\
 check("profile instances (Angel, index paper bots) keep the factor rule", st.config_values["LATE_ENTRY_LOTS"] == 0)
 main.LATE_ENTRY_LOTS = 0
 check("factor rule: 3 -> 1, 2 -> 1, 1 -> 1", (late("CALL_SELL", 3, 14), late("CALL_SELL", 2, 14), late("CALL_SELL", 1, 14)) == (1, 1, 1))
+
+main.LATE_ENTRY_LOTS = 2
+
+print("\n[13] not green by 14:00: minimum size, no pyramiding")
+check("shipped default is 1 lot", config.LATE_RED_DAY_LOTS == 1 and main.LATE_RED_DAY_LOTS == 1)
+for pnl, label in ((-5598.0, "red day"), (0.0, "flat day")):
+    main._day_realised_pnl = pnl
+    check(f"{label}: 14:00 onward strong 6 -> 1, moderate 4 -> 1, strangle 4 -> 1",
+          (late("CALL_SELL", 6, 14), late("PUT_SELL", 4, 14, 30), late("STRANGLE", 4, 15)) == (1, 1, 1))
+    check(f"{label}: before 14:00 is unchanged", late("CALL_SELL", 6, 13, 59) == 6)
+    check(f"{label}: _late_red_day true from 14:00 only",
+          main._late_red_day(datetime(2026, 12, 1, 14, 0)) and not main._late_red_day(datetime(2026, 12, 1, 13, 59)))
+sig = NS(action="CALL_SELL", lots=6, strangle_lots=6, reasons=[])
+main._apply_late_entry_sizing(sig, now=datetime(2026, 12, 1, 14, 30))
+check("the signal says why (red-day note, not the plain late note)", any("not green" in r for r in sig.reasons) and not any("Late entry" in r for r in sig.reasons))
+check("no-trade signals are left alone", main._apply_late_entry_sizing(NS(action="NO_TRADE", lots=0, reasons=[]), now=datetime(2026, 12, 1, 14)).lots == 0)
+main._day_realised_pnl = 1.0
+check("green by ₹1: back to the plain late cut (6 -> 2) and no red-day flag",
+      late("CALL_SELL", 6, 14) == 2 and not main._late_red_day(datetime(2026, 12, 1, 14, 30)))
+main._day_realised_pnl = -3000.0
+main.LATE_RED_DAY_LOTS = 0
+check("LATE_RED_DAY_LOTS = 0 switches it off", late("CALL_SELL", 6, 14) == 2 and not main._late_red_day(datetime(2026, 12, 1, 14, 30)))
+main.LATE_RED_DAY_LOTS = 1
+main.LATE_ENTRY_LOTS = 0
+check("profile instances (factor rule) also drop to 1 on a red day", late("CALL_SELL", 4, 14) == 1)
+main.LATE_ENTRY_LOTS = 2
+main._day_realised_pnl = 0.0
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)

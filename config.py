@@ -177,6 +177,9 @@ LATE_ENTRY_MIN         = 0
 LATE_ENTRY_LOTS        = 2       # owner bot (2026-11-30): every new entry after the cut-off is this many lots (never more than the
                                  # signal's). 0 = use the factor below instead — per-user profile instances do (userprofile.py).
 LATE_ENTRY_SIZE_FACTOR = 0.5     # fraction of the signal's lots, rounded down, never below 1 (only when LATE_ENTRY_LOTS = 0)
+LATE_RED_DAY_LOTS      = 1       # Rahul 2026-11-30: if the day has booked no profit by the cut-off (realised P&L <= 0), every new
+                                 # entry after it is this many lots, with no pyramiding — don't chase the day back in the last
+                                 # hours. 0 = off. Applies on top of the late cut above, on every instance.
 
 # ── Selling a hedge on the way out ────────────────────────────────
 # A hedge is sold only after its short's buy-back has FILLED. (30 Nov: sent 0.09 s after the buy-back, Zerodha still saw
