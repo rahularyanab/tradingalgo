@@ -174,7 +174,17 @@ DASH_SL_PROGRESS_RISK   = 0.7    # … → "AT RISK"
 # strangle's per-leg 2 -> 1). Signals and exits are unchanged.
 LATE_ENTRY_HOUR        = 14
 LATE_ENTRY_MIN         = 0
-LATE_ENTRY_SIZE_FACTOR = 0.5     # fraction of the signal's lots, rounded down, never below 1
+LATE_ENTRY_LOTS        = 2       # owner bot (2026-11-30): every new entry after the cut-off is this many lots (never more than the
+                                 # signal's). 0 = use the factor below instead — per-user profile instances do (userprofile.py).
+LATE_ENTRY_SIZE_FACTOR = 0.5     # fraction of the signal's lots, rounded down, never below 1 (only when LATE_ENTRY_LOTS = 0)
+
+# ── Selling a hedge on the way out ────────────────────────────────
+# A hedge is sold only after its short's buy-back has FILLED. (30 Nov: sent 0.09 s after the buy-back, Zerodha still saw
+# the short and refused the hedge sale for margin.)
+HEDGE_COVER_WAIT_SEC      = 10   # how long an exit waits for the buy-back to fill before selling the hedge
+HEDGE_SELL_RETRIES        = 4    # a margin refusal of the hedge sale is retried this many times...
+HEDGE_SELL_RETRY_SEC      = 2    # ...this far apart
+HEDGE_PENDING_GIVE_UP_MIN = 15   # still unsold: checked every minute for this long, then you are told to sell it by hand
 
 # ── Intra-scan guard ───────────────────────────────────────────────
 # Scans run every 15 min; between them the bot used to be blind, so a spot

@@ -50,7 +50,7 @@ _paths.ensure_dirs()          # per-instance logs/ and data/ (no-op for the defa
 
 from auth.kite_login import load_access_token
 from execution.order_manager import (
-    place_sell_order, place_buy_order, _fresh_ltp, place_buy_limit_exact, modify_order_price, square_off_position,
+    place_sell_order, place_buy_order, _fresh_ltp, OrderResult, place_buy_limit_exact, modify_order_price, square_off_position,
 )
 from config import (
     MARKET_OPEN_HOUR, MARKET_OPEN_MIN,
@@ -67,7 +67,8 @@ from config import (
     MAX_LOTS_DIRECTIONAL, MAX_LOTS_STRANGLE_LEG, LOW_PREMIUM_THRESHOLD, MARGIN_STEP_LOTS, MARGIN_FLOOR_LOTS,
     DAY_PROFIT_ARM_PNL, DAY_PROFIT_FLOOR, PROTECTED_MAX_LOTS, PROTECTED_DELTA_EST,
     GUARD_INTERVAL_SECONDS, SETTINGS,
-    LATE_ENTRY_HOUR, LATE_ENTRY_MIN, LATE_ENTRY_SIZE_FACTOR,
+    LATE_ENTRY_HOUR, LATE_ENTRY_MIN, LATE_ENTRY_SIZE_FACTOR, LATE_ENTRY_LOTS,
+    HEDGE_COVER_WAIT_SEC, HEDGE_SELL_RETRIES, HEDGE_SELL_RETRY_SEC, HEDGE_PENDING_GIVE_UP_MIN,
 )
 from data.market_data import get_kite_client, fetch_nifty_candles, get_current_nifty_price
 from data.option_chain import fetch_option_chain
@@ -424,12 +425,114 @@ def _sell_attempt(kite, symbol, premium):
 def _release_hedge(kite, symbol, qty: int, price) -> tuple:
     """Sell a hedge back after an entry that did not happen. Returns (ok, note); the note goes into the alert."""
     px = _fresh_ltp(kite, symbol) or price
-    r = place_sell_order(kite, symbol, qty, price=px)
+    r = _sell_with_margin_retry(kite, symbol, qty, px)
     if r.success:
         logger.info(f"Hedge unwound: SOLD {symbol}  qty={qty}")
         return True, f"hedge unwound OK (sold {symbol} x{qty} @ {px})"
     logger.error(f"HEDGE UNWIND FAILED — naked position remains: {symbol}  qty={qty}  error={r.error}")
     return False, f"HEDGE UNWIND FAILED — naked {symbol} qty={qty} still open, manual action required: {r.error}"
+
+
+def _sell_with_margin_retry(kite, symbol, qty: int, price):
+    """Sell a hedge; a margin refusal is retried — the broker may not have registered a buy-back yet."""
+    r = place_sell_order(kite, symbol, qty, price=price)
+    for _ in range(HEDGE_SELL_RETRIES):
+        if r.success or not _is_margin_error(r.error):
+            break
+        time.sleep(HEDGE_SELL_RETRY_SEC)
+        r = place_sell_order(kite, symbol, qty, price=_fresh_ltp(kite, symbol) or price)
+    return r
+
+
+def _wait_for_fill(kite, order_id) -> bool:
+    """True once order `order_id` shows COMPLETE; False if it is rejected or cancelled, or not seen filled within HEDGE_COVER_WAIT_SEC."""
+    deadline = time.monotonic() + HEDGE_COVER_WAIT_SEC
+    while True:
+        try:
+            status = next((o.get("status") for o in kite.orders() if str(o.get("order_id")) == str(order_id)), None)
+        except Exception as e:
+            logger.warning(f"Could not read the order book while waiting for {order_id}: {e}")
+            status = None
+        if status == "COMPLETE":
+            return True
+        if status in ("REJECTED", "CANCELLED") or time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
+_pending_hedges: list = []     # hedges an exit could not sell yet — see sell_pending_hedges()
+
+
+def _queued(result) -> bool:
+    return str(result.error).startswith("QUEUED")
+
+
+def _queue_hedge(symbol, qty: int, cover, why: str):
+    _pending_hedges.append(dict(symbol=symbol, qty=qty, short=getattr(cover, "symbol", None),
+                                order_id=getattr(cover, "order_id", None), t=datetime.now()))
+    logger.warning(f"Hedge {symbol} x{qty} queued: {why}")
+    send_error_alert(f"⏳ Hedge {symbol} x{qty} NOT sold yet: {why}. The bot checks every minute and sells it once the short "
+                     f"is bought back. Leave it unless the bot tells you otherwise.")
+    return OrderResult(False, None, f"QUEUED: {why}", symbol, "SELL", qty, "NRML")
+
+
+def _sell_hedge(kite, symbol, qty: int, price, cover=None):
+    """
+    Sell a hedge AFTER the short it protects has been bought back (`cover` = that buy order's result): wait for the fill,
+    retry a margin refusal, and if it still can't be sold, queue it for sell_pending_hedges().
+    """
+    if cover is not None and not cover.success:
+        return _queue_hedge(symbol, qty, cover, "the buy-back was refused")
+    order_id = getattr(cover, "order_id", None)
+    if order_id and not _wait_for_fill(kite, order_id):
+        return _queue_hedge(symbol, qty, cover, "the buy-back has not filled")
+    r = _sell_with_margin_retry(kite, symbol, qty, price)
+    if not r.success and _is_margin_error(r.error):
+        return _queue_hedge(symbol, qty, cover, f"the broker refused the sale ({str(r.error)[:120]})")
+    return r
+
+
+def _hedge_in_use(symbol) -> int:
+    """Shares of `symbol` the CURRENT trade holds as its hedge — never sold on behalf of an older, closed trade."""
+    t = monitor.trade
+    if t is None:
+        return 0
+    return sum(_held(l.get("hedge_qty", 0), t.lots) for l in _trade_leg_specs(t) if l.get("hedge_symbol") == symbol)
+
+
+def sell_pending_hedges(now: Optional[datetime] = None):
+    """
+    Runs every minute: sell a queued hedge once its short is no longer short. Never sells more than is actually spare at the
+    broker (you may have sold some yourself), and gives up with a loud alert after HEDGE_PENDING_GIVE_UP_MIN or at the close.
+    """
+    if not _pending_hedges:
+        return
+    now = now or datetime.now()
+    try:
+        kite = _get_kite()
+        live = {p["tradingsymbol"]: p.get("quantity", 0) for p in kite.positions()["net"]}
+        orders = kite.orders()
+    except Exception as e:
+        logger.warning(f"Pending hedge check: could not reach the broker ({e}) — will retry")
+        return
+    for h in list(_pending_hedges):
+        spare = min(h["qty"], max(0, live.get(h["symbol"], 0) - _hedge_in_use(h["symbol"])))
+        if spare <= 0:
+            _pending_hedges.remove(h)
+            _post(f"✅ Hedge `{h['symbol']}` is no longer open at the broker — nothing left to sell.")
+            continue
+        covered = ((h["short"] is not None and live.get(h["short"], 0) >= 0)
+                   or any(str(o.get("order_id")) == str(h["order_id"]) and o.get("status") == "COMPLETE" for o in orders))
+        if covered and _is_market_open():
+            r = _sell_with_margin_retry(kite, h["symbol"], spare, _fresh_ltp(kite, h["symbol"]))
+            if r.success:
+                _pending_hedges.remove(h)
+                live[h["symbol"]] -= spare
+                _post(f"✅ *Hedge sold* — `{h['symbol']}` x{spare} (it had been waiting).")
+                continue
+        if not _is_market_open() or (now - h["t"]).total_seconds() / 60 >= HEDGE_PENDING_GIVE_UP_MIN:
+            _pending_hedges.remove(h)
+            send_error_alert(f"🚨 Hedge {h['symbol']} x{spare} is still open and the bot has stopped trying — sell it by hand.")
 
 
 def _buy_hedges(kite, hedges: list):
@@ -632,8 +735,8 @@ def _protected_lots(requested_lots: int, sl_distance_pts: float) -> int:
 
 
 def _apply_late_entry_sizing(final, now: Optional[datetime] = None):
-    """New entries from LATE_ENTRY_HOUR:MIN onward are sized down by
-    LATE_ENTRY_SIZE_FACTOR (rounded down, minimum 1 lot). Mutates `final` so
+    """New entries from LATE_ENTRY_HOUR:MIN onward are sized down: to LATE_ENTRY_LOTS lots when set (never more than the
+    signal asked for), else by LATE_ENTRY_SIZE_FACTOR (rounded down, minimum 1 lot). Mutates `final` so
     the Telegram signal shows the size actually traded."""
     now = now or datetime.now()
     if final.action not in ("CALL_SELL", "PUT_SELL", "STRANGLE"):
@@ -642,7 +745,7 @@ def _apply_late_entry_sizing(final, now: Optional[datetime] = None):
         return final
     attr = "strangle_lots" if final.action == "STRANGLE" else "lots"
     cur  = getattr(final, attr)
-    new  = max(1, int(cur * LATE_ENTRY_SIZE_FACTOR))
+    new  = min(cur, LATE_ENTRY_LOTS) if LATE_ENTRY_LOTS > 0 else max(1, int(cur * LATE_ENTRY_SIZE_FACTOR))
     if new < cur:
         setattr(final, attr, new)
         note = f"⏰ Late entry (after {LATE_ENTRY_HOUR:02d}:{LATE_ENTRY_MIN:02d}): sized {new} lot(s) instead of {cur}"
@@ -900,7 +1003,7 @@ def _restore_positions_from_kite():
     )
 
 
-def _unwind_hedge_slice(kite, oc, opt_type: str, hedge_symbol, hedge_strike, hedge_entry, qty: int, what: str):
+def _unwind_hedge_slice(kite, oc, opt_type: str, hedge_symbol, hedge_strike, hedge_entry, qty: int, what: str, cover=None):
     """
     Sell back `qty` shares of a far-OTM hedge after the sold option has been bought
     back (buy-back FIRST, so the position is never briefly under-hedged). Called when
@@ -934,10 +1037,12 @@ def _unwind_hedge_slice(kite, oc, opt_type: str, hedge_symbol, hedge_strike, hed
         )
         return None, 0.0, False, f"hedge {hedge_symbol} x{qty} NOT sold (no price)"
     try:
-        r = place_sell_order(kite, hedge_symbol, qty, price=price)
+        r = _sell_hedge(kite, hedge_symbol, qty, price, cover=cover)
     except Exception as e:
         send_error_alert(f"{what}: hedge unwind order error ({hedge_symbol} x{qty}): {e}")
         return None, 0.0, False, f"hedge {hedge_symbol} x{qty} NOT sold ({e})"
+    if not r.success and _queued(r):                       # already reported; sell_pending_hedges() takes it from here
+        return None, 0.0, False, f"hedge {hedge_symbol} x{qty} not sold yet"
     if not r.success:
         send_error_alert(
             f"⚠️ {what}: sold leg bought back but the matching HEDGE {hedge_symbol} x{qty} was NOT sold "
@@ -967,7 +1072,7 @@ def _close_directional_slice(trade, kite, spot, oc_exit, exit_qty, tag, time_lab
             if trade.hedge_symbol and trade.hedge_strike and oc_exit:
                 hedge_exit_ltp, _, _, _ = _unwind_hedge_slice(
                     kite, oc_exit, opt_type, trade.hedge_symbol, trade.hedge_strike, trade.hedge_entry_premium,
-                    hedge_qty, f"{tag} exit {trade.action} {trade.strike}")
+                    hedge_qty, f"{tag} exit {trade.action} {trade.strike}", cover=r)
         except Exception as e:
             send_error_alert(f"Force exit order error: {e}")
 
@@ -1415,13 +1520,14 @@ def _check_sl_hit(kite, trade: TradeState, spot: float, oc=None) -> bool:
             ce_exit_ltp = sd.ltp if sd and sd.ltp > 0 else None
             try:
                 ep = _buy_price(oc, "CE", legs.ce_strike) if oc else None
-                place_buy_order(kite, legs.ce_symbol, trade.lots, price=ep)
+                cover = place_buy_order(kite, legs.ce_symbol, trade.lots, price=ep)
                 hedge_ce_exit_ltp = None
                 if legs.hedge_ce_symbol:
                     hsd = oc.call_data.get(legs.hedge_ce_strike) if oc else None
                     hedge_ce_exit_ltp = hsd.ltp if hsd and hsd.ltp > 0 else None
                     hp = _sell_price(oc, "CE", legs.hedge_ce_strike) if oc else None
-                    place_sell_order(kite, legs.hedge_ce_symbol, _held(legs.hedge_ce_qty, trade.lots), price=hp)
+                    if not _sell_hedge(kite, legs.hedge_ce_symbol, _held(legs.hedge_ce_qty, trade.lots), hp, cover=cover).success:
+                        hedge_ce_exit_ltp = None
             except Exception as e:
                 send_error_alert(f"CE SL exit order error: {e}")
                 hedge_ce_exit_ltp = None
@@ -1450,13 +1556,14 @@ def _check_sl_hit(kite, trade: TradeState, spot: float, oc=None) -> bool:
             pe_exit_ltp = sd.ltp if sd and sd.ltp > 0 else None
             try:
                 ep = _buy_price(oc, "PE", legs.pe_strike) if oc else None
-                place_buy_order(kite, legs.pe_symbol, trade.lots, price=ep)
+                cover = place_buy_order(kite, legs.pe_symbol, trade.lots, price=ep)
                 hedge_pe_exit_ltp = None
                 if legs.hedge_pe_symbol:
                     hsd = oc.put_data.get(legs.hedge_pe_strike) if oc else None
                     hedge_pe_exit_ltp = hsd.ltp if hsd and hsd.ltp > 0 else None
                     hp = _sell_price(oc, "PE", legs.hedge_pe_strike) if oc else None
-                    place_sell_order(kite, legs.hedge_pe_symbol, _held(legs.hedge_pe_qty, trade.lots), price=hp)
+                    if not _sell_hedge(kite, legs.hedge_pe_symbol, _held(legs.hedge_pe_qty, trade.lots), hp, cover=cover).success:
+                        hedge_pe_exit_ltp = None
             except Exception as e:
                 send_error_alert(f"PE SL exit order error: {e}")
                 hedge_pe_exit_ltp = None
@@ -1509,11 +1616,11 @@ def _check_sl_hit(kite, trade: TradeState, spot: float, oc=None) -> bool:
                 sd = (oc.call_data if opt_type == "CE" else oc.put_data).get(trade.strike)
                 exit_ltp = sd.ltp if sd and sd.ltp > 0 else None
             ep = _buy_price(oc, opt_type, trade.strike) if oc else None
-            place_buy_order(kite, trade.symbol, trade.lots, price=ep)
+            cover = place_buy_order(kite, trade.symbol, trade.lots, price=ep)
             if trade.hedge_symbol and trade.hedge_strike:
                 hedge_exit_ltp, _, _, _ = _unwind_hedge_slice(
                     kite, oc, opt_type, trade.hedge_symbol, trade.hedge_strike, trade.hedge_entry_premium,
-                    hedge_qty, f"SL exit {trade.action} {trade.strike}")
+                    hedge_qty, f"SL exit {trade.action} {trade.strike}", cover=cover)
         except Exception as e:
             send_error_alert(f"SL exit order error: {e}")
 
@@ -1898,9 +2005,11 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                 hsd = oc.call_data.get(strangle_legs.hedge_ce_strike)
                 hedge_exit_ltp = hsd.ltp if hsd and hsd.ltp > 0 else None
                 hp = _sell_price(oc, "CE", strangle_legs.hedge_ce_strike)
-                hr = place_sell_order(kite, strangle_legs.hedge_ce_symbol, _held(strangle_legs.hedge_ce_qty, qty), price=hp)
+                hr = _sell_hedge(kite, strangle_legs.hedge_ce_symbol, _held(strangle_legs.hedge_ce_qty, qty), hp, cover=r)
                 if not hr.success:
-                    send_error_alert(f"CE hedge unwind failed: {hr.error}")
+                    hedge_exit_ltp = None
+                    if not _queued(hr):
+                        send_error_alert(f"CE hedge unwind failed: {hr.error}")
             main_pnl  = (strangle_legs.ce_entry_premium - (exit_ltp or strangle_legs.ce_entry_premium)) * qty
             hedge_pnl = (
                 (hedge_exit_ltp - strangle_legs.hedge_ce_entry_premium) * _held(strangle_legs.hedge_ce_qty, qty)
@@ -1932,9 +2041,11 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                 hsd = oc.put_data.get(strangle_legs.hedge_pe_strike)
                 hedge_exit_ltp = hsd.ltp if hsd and hsd.ltp > 0 else None
                 hp = _sell_price(oc, "PE", strangle_legs.hedge_pe_strike)
-                hr = place_sell_order(kite, strangle_legs.hedge_pe_symbol, _held(strangle_legs.hedge_pe_qty, qty), price=hp)
+                hr = _sell_hedge(kite, strangle_legs.hedge_pe_symbol, _held(strangle_legs.hedge_pe_qty, qty), hp, cover=r)
                 if not hr.success:
-                    send_error_alert(f"PE hedge unwind failed: {hr.error}")
+                    hedge_exit_ltp = None
+                    if not _queued(hr):
+                        send_error_alert(f"PE hedge unwind failed: {hr.error}")
             main_pnl  = (strangle_legs.pe_entry_premium - (exit_ltp or strangle_legs.pe_entry_premium)) * qty
             hedge_pnl = (
                 (hedge_exit_ltp - strangle_legs.hedge_pe_entry_premium) * _held(strangle_legs.hedge_pe_qty, qty)
@@ -2188,8 +2299,10 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                     if strangle_legs.hedge_ce_symbol:
                         hsd = oc.call_data.get(strangle_legs.hedge_ce_strike)
                         hedge_ce_exit_ltp = hsd.ltp if hsd and hsd.ltp > 0 else None
-                        hr = place_sell_order(kite, strangle_legs.hedge_ce_symbol, _held(strangle_legs.hedge_ce_qty, qty), price=_sell_price(oc, "CE", strangle_legs.hedge_ce_strike))
-                        if not hr.success: send_error_alert(f"CE hedge unwind failed: {hr.error}")
+                        hr = _sell_hedge(kite, strangle_legs.hedge_ce_symbol, _held(strangle_legs.hedge_ce_qty, qty), _sell_price(oc, "CE", strangle_legs.hedge_ce_strike), cover=r)
+                        if not hr.success:
+                            hedge_ce_exit_ltp = None
+                            if not _queued(hr): send_error_alert(f"CE hedge unwind failed: {hr.error}")
                     ce_main_pnl  = (strangle_legs.ce_entry_premium - (ce_exit_ltp or strangle_legs.ce_entry_premium)) * qty
                     ce_hedge_pnl = (
                         (hedge_ce_exit_ltp - strangle_legs.hedge_ce_entry_premium) * _held(strangle_legs.hedge_ce_qty, qty)
@@ -2214,8 +2327,10 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                     if strangle_legs.hedge_pe_symbol:
                         hsd = oc.put_data.get(strangle_legs.hedge_pe_strike)
                         hedge_pe_exit_ltp = hsd.ltp if hsd and hsd.ltp > 0 else None
-                        hr = place_sell_order(kite, strangle_legs.hedge_pe_symbol, _held(strangle_legs.hedge_pe_qty, qty), price=_sell_price(oc, "PE", strangle_legs.hedge_pe_strike))
-                        if not hr.success: send_error_alert(f"PE hedge unwind failed: {hr.error}")
+                        hr = _sell_hedge(kite, strangle_legs.hedge_pe_symbol, _held(strangle_legs.hedge_pe_qty, qty), _sell_price(oc, "PE", strangle_legs.hedge_pe_strike), cover=r)
+                        if not hr.success:
+                            hedge_pe_exit_ltp = None
+                            if not _queued(hr): send_error_alert(f"PE hedge unwind failed: {hr.error}")
                     pe_main_pnl  = (strangle_legs.pe_entry_premium - (pe_exit_ltp or strangle_legs.pe_entry_premium)) * qty
                     pe_hedge_pnl = (
                         (hedge_pe_exit_ltp - strangle_legs.hedge_pe_entry_premium) * _held(strangle_legs.hedge_pe_qty, qty)
@@ -2239,7 +2354,7 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                 if trade.hedge_symbol and trade.hedge_strike:
                     hedge_exit_ltp, _, _, _ = _unwind_hedge_slice(
                         kite, oc, opt_type, trade.hedge_symbol, trade.hedge_strike, trade.hedge_entry_premium,
-                        _held(trade.hedge_qty, qty), f"Exit {trade.action} {trade.strike}")
+                        _held(trade.hedge_qty, qty), f"Exit {trade.action} {trade.strike}", cover=r)
         if trade.action != "STRANGLE":
             main_pnl  = (trade.entry_premium - (exit_ltp or trade.entry_premium)) * qty
             hedge_pnl = (
@@ -2281,20 +2396,20 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                     r = place_buy_order(kite, strangle_legs.ce_symbol, qty, price=_buy_price(oc, "CE", strangle_legs.ce_strike))
                     if not r.success: send_error_alert(f"CE exit failed: {r.error}")
                     if strangle_legs.hedge_ce_symbol:
-                        hr = place_sell_order(kite, strangle_legs.hedge_ce_symbol, _held(strangle_legs.hedge_ce_qty, qty), price=_sell_price(oc, "CE", strangle_legs.hedge_ce_strike))
-                        if not hr.success: send_error_alert(f"CE hedge unwind failed: {hr.error}")
+                        hr = _sell_hedge(kite, strangle_legs.hedge_ce_symbol, _held(strangle_legs.hedge_ce_qty, qty), _sell_price(oc, "CE", strangle_legs.hedge_ce_strike), cover=r)
+                        if not hr.success and not _queued(hr): send_error_alert(f"CE hedge unwind failed: {hr.error}")
                 if strangle_legs.pe_active:
                     r = place_buy_order(kite, strangle_legs.pe_symbol, qty, price=_buy_price(oc, "PE", strangle_legs.pe_strike))
                     if not r.success: send_error_alert(f"PE exit failed: {r.error}")
                     if strangle_legs.hedge_pe_symbol:
-                        hr = place_sell_order(kite, strangle_legs.hedge_pe_symbol, _held(strangle_legs.hedge_pe_qty, qty), price=_sell_price(oc, "PE", strangle_legs.hedge_pe_strike))
-                        if not hr.success: send_error_alert(f"PE hedge unwind failed: {hr.error}")
+                        hr = _sell_hedge(kite, strangle_legs.hedge_pe_symbol, _held(strangle_legs.hedge_pe_qty, qty), _sell_price(oc, "PE", strangle_legs.hedge_pe_strike), cover=r)
+                        if not hr.success and not _queued(hr): send_error_alert(f"PE hedge unwind failed: {hr.error}")
             else:
                 r = place_buy_order(kite, trade.symbol, qty, price=_buy_price(oc, opt_type, trade.strike))
                 if not r.success: send_error_alert(f"Exit order failed: {r.error}")
                 if trade.hedge_symbol and trade.hedge_strike:
                     _unwind_hedge_slice(kite, oc, opt_type, trade.hedge_symbol, trade.hedge_strike,
-                                        trade.hedge_entry_premium, _held(trade.hedge_qty, qty), f"Reversal exit {trade.action} {trade.strike}")
+                                        trade.hedge_entry_premium, _held(trade.hedge_qty, qty), f"Reversal exit {trade.action} {trade.strike}", cover=r)
         monitor.clear_trade()
         strangle_legs = None
 
@@ -2654,7 +2769,7 @@ def main():
     )
     logger.info(
         f"Late-entry size cut: entries from {LATE_ENTRY_HOUR:02d}:{LATE_ENTRY_MIN:02d} are sized at "
-        f"{int(LATE_ENTRY_SIZE_FACTOR * 100)}% (min 1 lot)"
+        + (f"{LATE_ENTRY_LOTS} lot(s)" if LATE_ENTRY_LOTS > 0 else f"{int(LATE_ENTRY_SIZE_FACTOR * 100)}% (min 1 lot)")
     )
 
     if SETTINGS is not None:
@@ -2691,6 +2806,7 @@ def main():
         schedule.every().day.at(t).do(eod_flatten)
     # Stop-type exits (SL / day floor) get the same "did it really fill?" check, every minute.
     schedule.every(GUARD_INTERVAL_SECONDS).seconds.do(verify_exit_fills)
+    schedule.every(GUARD_INTERVAL_SECONDS).seconds.do(sell_pending_hedges)
     # …and ask the broker whether the flatten really filled ("accepted" != "filled").
     for t in _eod_verify_times():
         schedule.every().day.at(t).do(verify_eod_flatten, final=(t == _eod_verify_times()[-1]))

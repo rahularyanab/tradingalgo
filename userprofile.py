@@ -169,6 +169,7 @@ def build(data: dict, config_ns: dict, raw_text: str = "") -> Settings:
         "PYRAMID_STEP_LOTS": s.step_lots,
         "PROFIT_BOOK_STEP_LOTS": s.step_lots,
         "MARGIN_STEP_LOTS": 1, "MARGIN_FLOOR_LOTS": 1,         # a profile instance steps down one lot at a time, to 1 lot
+        "LATE_ENTRY_LOTS": 0,                                  # ...and sizes late entries by LATE_ENTRY_SIZE_FACTOR
         **s.thresholds,
     }
     broker = str(data["broker"]["name"]).strip().lower()
