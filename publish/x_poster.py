@@ -204,8 +204,11 @@ def scan_text(ev: dict) -> str:
     return _fit("\n".join(lines))
 
 
+MIN_SIZE_NOTE = "Minimum size: the day wasn't green by 2 PM"
+
+
 def model_lots(ev: dict) -> int:
-    return F.lots_for(F.STANDARD, ev.get("strength"), ev.get("structure"))
+    return F.lots_for(F.STANDARD, ev.get("strength"), ev.get("structure"), bool(ev.get("min_size")))
 
 
 def _lots_word(n: int) -> str:
@@ -230,6 +233,8 @@ def entry_text(ev: dict, late: bool) -> str:
     if ev.get("hedge"):
         h = ev["hedge"]
         lines.append(f"Hedge: bought {_lots_word(n)} {h['strike']} {legs[0]['leg']} @ {_px(h['price'])}")
+    if ev.get("min_size"):
+        lines.append(MIN_SIZE_NOTE)
     lines += [_when(ev), HASHTAGS]
     return _fit("\n".join(lines))
 

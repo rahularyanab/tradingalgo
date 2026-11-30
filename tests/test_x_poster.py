@@ -439,6 +439,26 @@ check("busy day: every announced entry still has its exit",
       (sum("NEW TRADE" in x for x in ts_), sum("TRADE CLOSED" in x for x in ts_)))
 check("busy day: bookings give way first, exits never do", sum("PROFIT BOOKED" in x for x in ts_) < 5)
 
+# ── 7d. not green by 2 PM: the model trades minimum size too (Rahul, 2026-12-01) ─
+print("minimum size after a red morning")
+reset("minsize")
+at(2026, 12, 21, 9, 5); tick()
+at(2026, 12, 21, 14, 30); t = directional(2); feed.trade_entry(t, 24300, strength="STRONG", min_size=True); tick()
+e = SENT[-1][1]
+check("flagged entry: 1 lot on X, not the strong 3", "Sold 1 lot 24500 CE" in e and "3 lots" not in e, e)
+check("…hedge 1 lot too, and the post says why", "Hedge: bought 1 lot 24800" in e and xp.MIN_SIZE_NOTE in e, e)
+check("…within 280", xp._weight(e) <= 280, xp._weight(e))
+at(2026, 12, 21, 15, 0); feed.trade_exit(t, 120.0, -2600.0, "SL_HIT", 24460); tick()
+check("its result is 1 lot's share (−2600 / 2)", "Trade result: −₹1,300 (1 lot)" in SENT[-1][1], SENT[-1][1])
+at(2026, 12, 22, 14, 30); t = directional(2); feed.trade_entry(t, 24300, strength="STRONG"); tick()
+check("unflagged late entry keeps the model size and no note", "Sold 3 lots" in SENT[-1][1] and xp.MIN_SIZE_NOTE not in SENT[-1][1], SENT[-1][1])
+from publish import follow as F_
+pos_ = F_.new_position({"position_id": "x", "strength": "STRONG", "structure": "CALL_SELL", "entry_lots": 2, "min_size": True,
+                        "legs": [{"leg": "CE", "strike": 24500, "price": 100.0}]})
+check("ledger: every plan opens at 1 lot when flagged", pos_["sizes"]["standard"]["n"] == 1 and pos_["sizes"]["small"]["n"] == 1)
+check("signal feed writes the flag only when set", '"min_size": true' in feed.OUTBOX.read_text()
+      and feed.OUTBOX.read_text().count('"min_size"') == 1)
+
 xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS = FULL
 xp.QUOTE_FROM = xp.QUOTE_UNTIL = xp.dtime(0, 0)
 

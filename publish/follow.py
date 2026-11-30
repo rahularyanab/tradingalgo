@@ -7,6 +7,9 @@ Size plans (lots by signal grade):
               Rahul 2026-11-26: for ~₹5 lakh trading capital — changed from 3/2/2)
     SMALL     1 lot for every grade                         ("Small" DMs; for ~₹2 lakh capital)
 
+Minimum size: an ENTRY flagged "min_size" (the bot's rule: the day not green by 14:00) opens every plan
+at MIN_LOTS, as the bot itself does (Rahul 2026-12-01).
+
 Whole lots: after every owner event (whatever lots the owner actually got filled), a follower's
 open lots on each leg become
     target = round(size × owner_open / owner_start), an exact half rounding DOWN (= book the extra
@@ -28,9 +31,12 @@ STANDARD = {"STRONG": 3, "MODERATE": 2, "STRANGLE": 1}
 SMALL = {"STRONG": 1, "MODERATE": 1, "STRANGLE": 1}
 PLANS = {"standard": STANDARD, "small": SMALL}
 LOT_SIZE = 65
+MIN_LOTS = 1
 
 
-def lots_for(plan: dict, grade: Optional[str], structure: Optional[str]) -> int:
+def lots_for(plan: dict, grade: Optional[str], structure: Optional[str], min_size: bool = False) -> int:
+    if min_size:
+        return MIN_LOTS
     if grade in plan:
         return plan[grade]
     if structure == "STRANGLE":
@@ -59,6 +65,7 @@ def new_position(ev: dict) -> dict:
     start = ev.get("entry_lots") or 0
     pos = {
         "id": ev.get("position_id"), "grade": ev.get("strength"), "structure": ev.get("structure"),
+        "min_size": bool(ev.get("min_size")),
         "start": start, "owner_open": {l["leg"]: start for l in ev["legs"]},
         "legs": {l["leg"]: {"strike": l["strike"], "symbol": l.get("symbol"), "price": l.get("price")} for l in ev["legs"]},
         "hedge": ev.get("hedge"), "sl_spot": ev.get("sl_spot"), "sl_spot_put": ev.get("sl_spot_put"),
@@ -72,7 +79,7 @@ def new_position(ev: dict) -> dict:
 
 def size_state(pos: dict, plan_name: str) -> dict:
     if plan_name not in pos["sizes"]:
-        n = lots_for(PLANS[plan_name], pos["grade"], pos["structure"])
+        n = lots_for(PLANS[plan_name], pos["grade"], pos["structure"], pos.get("min_size", False))
         pos["sizes"][plan_name] = {"n": n, "open": {leg: n for leg in pos["owner_open"]}, "rs": 0.0, "exact": True}
     return pos["sizes"][plan_name]
 

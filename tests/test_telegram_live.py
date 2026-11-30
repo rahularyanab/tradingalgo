@@ -614,5 +614,17 @@ pub.run_once(CLOCK[0])
 check("…and sends it on the next pass", len(msgs(tg, CH)) == 4 and "Day closed" in msgs(tg, CH)[3])
 check("queue survives a restart (kept in state)", json.loads(T.STATE.read_text())["channel_queue"] == [])
 
+print("\nminimum size after a red morning (channel)")
+ev_ = {"type": "ENTRY", "position_id": "m1", "structure": "CALL_SELL", "strength": "STRONG", "entry_lots": 2, "min_size": True,
+       "legs": [{"leg": "CE", "strike": 24500, "symbol": "S", "price": 100.0}], "hedge": {"strike": 24800, "price": 10.0},
+       "spot": 24300, "sl_spot": 24450, "expiry": "2026-12-22", "ts": "2026-12-21T14:30:00+05:30"}
+pos_ = T.F.new_position(ev_)
+m_ = T.entry_msg(ev_, pos_, "standard")
+check("flagged entry: channel says 1 lot and why", "Sell <b>1 lot</b> 24500 CE" in m_ and "buy <b>1 lot</b> 24800" in m_
+      and T.X.MIN_SIZE_NOTE in m_, m_)
+ev_.pop("min_size"); pos_ = T.F.new_position(ev_)
+check("unflagged: standard strong 3 lots, no note", "Sell <b>3 lots</b>" in T.entry_msg(ev_, pos_, "standard")
+      and T.X.MIN_SIZE_NOTE not in T.entry_msg(ev_, pos_, "standard"))
+
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)

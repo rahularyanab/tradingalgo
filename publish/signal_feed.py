@@ -138,11 +138,13 @@ def _guard(fn):
 # ── public API (called from main.py) ─────────────────────────────────────────
 
 @_guard
-def trade_entry(trade, spot: float, strangle: Optional[dict] = None, strength: Optional[str] = None) -> Optional[dict]:
+def trade_entry(trade, spot: float, strangle: Optional[dict] = None, strength: Optional[str] = None,
+                min_size: bool = False) -> Optional[dict]:
     """A new position was opened. `trade` is the bot's TradeState. For a strangle pass
     strangle={ce_strike, ce_symbol, ce_price, pe_strike, pe_symbol, pe_price}. `strength` is the
     signal's grade (STRONG / MODERATE / STRANGLE): public posts size trades by it, not by the lots
-    actually filled (which margin step-down and late-entry sizing can cut)."""
+    actually filled (which margin step-down and late-entry sizing can cut). `min_size` = the bot's
+    "not green by 14:00" rule fired: public posts then show the minimum size (1 lot) too."""
     st = _load_state()
     if st.get("position"):
         logger.warning(f"signal_feed: entry while position {st['position']['id']} still open — replacing it")
@@ -164,6 +166,8 @@ def trade_entry(trade, spot: float, strangle: Optional[dict] = None, strength: O
         "spot": _r(spot), "sl_spot": _r(trade.sl_spot_level), "lots_open": lots, "entry_lots": lots,
         "expiry": trade.expiry, "strength": strength,
     }
+    if min_size:
+        event["min_size"] = True
     if trade.action == "STRANGLE" and trade.sl_put:
         event["sl_spot_put"] = _r(trade.sl_put)
     if trade.hedge_symbol:

@@ -224,7 +224,7 @@ def _lots(n) -> str:
 
 
 def _plan_lots(plan_name: str, pos: dict) -> int:
-    return F.lots_for(F.PLANS[plan_name], pos.get("grade"), pos.get("structure"))
+    return F.lots_for(F.PLANS[plan_name], pos.get("grade"), pos.get("structure"), pos.get("min_size", False))
 
 
 def _stop_line(pos: dict) -> str:
@@ -266,6 +266,8 @@ def entry_msg(ev: dict, pos: dict, plan_name: str) -> str:
         lines.append(f"Hedge: buy <b>{_lots(n)}</b> {h['strike']} {ev['legs'][0]['leg']} @ {X._px(h['price'])}")
     lines.append(f"Expiry {ev.get('expiry')} · Spot {X._num(ev.get('spot'))}")
     lines.append(_stop_line(pos))
+    if pos.get("min_size"):
+        lines.append("🧯 " + X.MIN_SIZE_NOTE)
     lines.append(f"⏰ {X._ts(ev):%H:%M} IST")
     return "\n".join(lines)
 
