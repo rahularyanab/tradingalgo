@@ -2,7 +2,7 @@
 Pause / resume — the "something looks wrong, stop it" switch.
 
 PAUSED means: no new trades, no size added to an open trade, no re-entry after a reversal.
-It NEVER blocks protection: stop-loss, the day-loss floor, signal/profit exits, the 3:25 flatten and the fill
+It NEVER blocks protection: stop-loss, the day-loss floor, signal/profit exits, the 3:15 flatten and the fill
 checks all keep running, so pausing can't strand an open position.
 
 Two switches, both plain files so they survive restarts and can be read cheaply every scan:
@@ -102,4 +102,4 @@ def open_trade_note() -> str:
         return "No trade is open."
     from config import NIFTY_LOT_SIZE
     lots = int(t.get("lots", 0)) // NIFTY_LOT_SIZE
-    return f"Open: {t['action'].replace('_', ' ')} {t['strike']} ({lots} lot{'s' if lots != 1 else ''}) — still managed: stop-loss, exits and the 3:25 flatten run as usual."
+    return f"Open: {t['action'].replace('_', ' ')} {t['strike']} ({lots} lot{'s' if lots != 1 else ''}) — still managed: stop-loss, exits and the 3:15 flatten run as usual."

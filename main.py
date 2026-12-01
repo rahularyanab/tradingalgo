@@ -20,7 +20,7 @@ along the way (PROFIT_BOOK_STEP1_PNL / STEP2_PNL, PROFIT_BOOK_STEP_LOTS lots eac
 -₹DAILY_MAX_LOSS force-closes the open position, not just new entries.
 
 Everything — directionals and strangles — is flattened in one shot at
-EOD_FLATTEN (config.py; currently 3:25 PM) every day: purely intraday.
+EOD_FLATTEN (config.py; currently 3:15 PM) every day: purely intraday.
 No new strangles on Friday after 12 PM.
 
 Requires:
@@ -115,21 +115,28 @@ _EOD_LABEL = f"{EOD_FLATTEN_HOUR - 12}:{EOD_FLATTEN_MIN:02d} PM"   # derived fro
 
 
 def _eod_verify_times() -> list:
-    """['15:26', '15:29'] — an early "did it fill?" check and a final one a
-    minute before the close."""
+    """['15:16', '15:19', '15:29'] — an early "did it fill?" check, a second one
+    3 minutes later (so a stuck exit is not left until the close) and a final one
+    a minute before the close."""
     first = EOD_FLATTEN_HOUR * 60 + EOD_FLATTEN_MIN + EOD_VERIFY_AFTER_MIN
     last  = MARKET_CLOSE_HOUR * 60 + MARKET_CLOSE_MIN - 1
-    times = sorted({min(first, last), last})
+    times = sorted({min(first, last), min(first + 3, last), last})
     return [f"{t // 60:02d}:{t % 60:02d}" for t in times]
 
 
 def _eod_flatten_times() -> list:
-    """['15:25', '15:27'] — the flatten and its one retry. The retry is capped
+    """['15:15', '15:17'] — the flatten and its one retry. The retry is capped
     inside the session (market closes MARKET_CLOSE_HOUR:MIN)."""
     first = EOD_FLATTEN_HOUR * 60 + EOD_FLATTEN_MIN
     retry = min(first + EOD_FLATTEN_RETRY_AFTER_MIN, MARKET_CLOSE_HOUR * 60 + MARKET_CLOSE_MIN - 1)
     times = [first] + ([retry] if retry > first else [])
     return [f"{t // 60:02d}:{t % 60:02d}" for t in times]
+
+
+def _next_eod_check(now: Optional[datetime] = None) -> str:
+    """The first fill check still to come (the final one if none is)."""
+    hm = (now or datetime.now()).strftime("%H:%M")
+    return next((t for t in _eod_verify_times() if t > hm), _eod_verify_times()[-1])
 
 
 def _fmt_pnl(p: float) -> str:
@@ -1365,9 +1372,9 @@ def verify_eod_flatten(final: bool = False):
     """
     "Order accepted" is not "order filled" (Aug 24: an exit the bot believed
     done never filled). After the flatten has sent its orders, ask the broker
-    whether the sold legs are really gone. Scheduled twice — shortly after the
-    flatten and, with final=True, a minute before the close. Silent when
-    nothing was flattened.
+    whether the sold legs are really gone. Scheduled at each _eod_verify_times():
+    shortly after the flatten and, last with final=True, a minute before the
+    close. Silent when nothing was flattened.
     """
     global _eod_verify
     if not _eod_verify:
@@ -1404,7 +1411,7 @@ def verify_eod_flatten(final: bool = False):
             "🚨 EOD flatten: position NOT closed at the broker! "
             + " | ".join(still)
             + " — close it manually before the 15:30 close."
-            + ("" if last else f" The bot checks again at {_eod_verify_times()[-1]}.")
+            + ("" if last else f" The bot checks again at {_next_eod_check()}.")
         )
         if last:
             _eod_verify = []

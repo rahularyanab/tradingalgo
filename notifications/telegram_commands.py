@@ -89,7 +89,7 @@ def _handle(text: str, chat_id: str) -> None:
             "`/removesr <price> [resistance|support]` — remove a level\n"
             "`/pnl [YYYY-MM]` — daily P&L for the bot's own trades (default: this month)\n"
             "`/params`   — your settings (capital, daily limit, lots)\n"
-            "`/pause`    — stop NEW trades; an open trade keeps its stop-loss and closes by 3:25 PM\n"
+            "`/pause`    — stop NEW trades; an open trade keeps its stop-loss and closes by 3:15 PM\n"
             "`/resume`   — allow new trades again\n"
             "`/status`   — paused or running, and any open trade\n"
             + ("`/pauseall` / `/resumeall` — pause or resume EVERY bot on this server (owner)\n" if SETTINGS is None or SETTINGS.owner else "") +
@@ -105,7 +105,7 @@ def _handle(text: str, chat_id: str) -> None:
         if cmd == "/pause":
             changed = control.pause()
             _send(chat_id, ("⏸ *Paused.*" if changed else "Already paused.") +
-                  "\nNo new trades and no added size. An open trade keeps its stop-loss and is still closed by 3:25 PM.\n"
+                  "\nNo new trades and no added size. An open trade keeps its stop-loss and is still closed by 3:15 PM.\n"
                   f"{control.open_trade_note()}\nSend /resume to continue.")
         elif cmd == "/resume":
             was_all = control.global_paused()

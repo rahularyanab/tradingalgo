@@ -86,13 +86,13 @@ ENTRY_START_HOUR   = 10
 ENTRY_START_MIN    = 0            # first entry only after 10:00 (avoids opening noise)
 FORCE_EXIT_HOUR    = 14
 FORCE_EXIT_MIN     = 55           # entry window closes at 14:55 — no new trades this late (unchanged)
-EOD_FLATTEN_HOUR   = 15           # 3:25 PM — single full flatten of whatever's open, every day, no
-EOD_FLATTEN_MIN    = 25           # exceptions (directionals AND strangles — purely intraday). Was 3:15 until
-                                   # 2026-10-14 (Rahul moved it later); market closes 15:30, so don't go past ~15:27.
-EOD_FLATTEN_RETRY_AFTER_MIN = 2   # second, identical flatten attempt this many minutes later (3:27). It is a
+EOD_FLATTEN_HOUR   = 15           # 3:15 PM — single full flatten of whatever's open, every day, no
+EOD_FLATTEN_MIN    = 15           # exceptions (directionals AND strangles — purely intraday). 3:25 from 2026-10-14
+                                   # to 2026-12-01, back to 3:15 at Rahul's request; market closes 15:30.
+EOD_FLATTEN_RETRY_AFTER_MIN = 2   # second, identical flatten attempt this many minutes later (3:17). It is a
                                    # no-op when nothing is open; it exists for a failed first attempt (chain fetch).
-EOD_VERIFY_AFTER_MIN = 1          # first "did the flatten actually fill?" check this many minutes after it (3:26);
-                                   # a final check runs a minute before the close (3:29)
+EOD_VERIFY_AFTER_MIN = 1          # first "did the flatten actually fill?" check this many minutes after it (3:16);
+                                   # another 3 minutes later (3:19) and a final one a minute before the close (3:29)
 # Auto re-pricing of a stuck exit (an SL / day-floor / EOD exit the broker has not filled). Each failed
 # fill check re-prices the resting order — or re-places it if it was rejected — more aggressively,
 # never for more than the leg's own size. Set EXIT_CHASE_ENABLED = False to go back to alert-only.

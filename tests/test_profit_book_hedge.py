@@ -253,7 +253,7 @@ check("public feed: hedge matched to the 2 sold lots, not 6", abs(FEED[-1][2] - 
 t = surplus(); main._check_sl_hit(object(), t, 22650.0, oc=OC())
 check("stop-loss", ORDERS == want and abs(float(journal()[-1]["hedge_pnl"]) - (4.0 - 6.15) * H) < 2, str(ORDERS))
 t = surplus(); main._close_directional_slice(t, object(), 22560.0, OC(), t.lots, "EOD_FLATTEN", "x")
-check("3:25 flatten", ORDERS == want, str(ORDERS))
+check("3:15 flatten", ORDERS == want, str(ORDERS))
 t = surplus(); main._handle_management_decision(main.ManagementDecision(action=main.REVERSE_PUT_SELL, reason="r", reasons=["r"], score=0), t, 22580.0, None, None, None, OC(), None)
 check("reversal exit", ORDERS == want and main.monitor.trade is None, str(ORDERS))
 t = surplus(); main._handle_management_decision(decision(1), t, 22580.0, None, None, None, OC(), None)
@@ -374,6 +374,14 @@ main._restore_positions_from_kite(); st = main.monitor.trade; ORDERS.clear()
 main._handle_management_decision(decision(2), st, 22450.0, None, None, None, OCS(), None)
 main._handle_management_decision(exit_decision("Target hit"), st, 22450.0, None, None, None, OCS(), None)
 check("strangle saved by the OLD code: after a booking, the close still sells all 3 lots of each hedge", sells() == sorted([("NIFTY26O1923200CE", 195), ("NIFTY26O1921700PE", 195)]), str(ORDERS))
+
+print("\n[19] end of day: exit at 3:15, retry at 3:17, fill checks at 3:16, 3:19 and 3:29")
+check("flatten and retry times", main._eod_flatten_times() == ["15:15", "15:17"] and main._EOD_LABEL == "3:15 PM", str(main._eod_flatten_times()))
+check("fill checks leave no long gap before the close", main._eod_verify_times() == ["15:16", "15:19", "15:29"], str(main._eod_verify_times()))
+nxt = [main._next_eod_check(datetime(2026, 12, 2, 15, m)) for m in (16, 19, 29)]
+check("the alert names the next check, not always the last", nxt == ["15:19", "15:29", "15:29"], str(nxt))
+check("no entry can follow the flatten", main.FORCE_EXIT_HOUR * 60 + main.FORCE_EXIT_MIN < 15 * 60 + 15
+      and main.STRANGLE_CUTOFF_HOUR * 60 + main.STRANGLE_CUTOFF_MIN < 15 * 60 + 15)
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
