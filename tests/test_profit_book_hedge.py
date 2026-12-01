@@ -309,6 +309,47 @@ for sold in (H, 130, 0):
     r = journal()[-1]
     check(f"hand close, {sold} of {H} hedge sold", abs(float(r["hedge_pnl"]) - ((4.0 - 6.15) * sold)) < 2 and left == ("" if sold == H else f"{HSYM} x{H - sold}"), str((left, r["hedge_pnl"])))
 
+print("\n[17b] closed by hand after other hand trades in the same option: only the NEWEST fills, up to the bot's quantity")
+CE = "NIFTY26O1922600CE"
+
+
+def fill(sym, side, qty, price, mins_ago, **extra):
+    return {"status": "COMPLETE", "order_timestamp": datetime.now() - timedelta(minutes=mins_ago), "tradingsymbol": sym,
+            "transaction_type": side, "filled_quantity": qty, "average_price": price, **extra}
+
+
+# 1 Dec 2026: entry, then an unrelated hand sell (184.75) and buy (168.80), then the real exit at 131.00
+dec1 = [fill(CE, "SELL", 65, 155.2, 50), fill(CE, "SELL", 65, 184.75, 30), fill(CE, "BUY", 65, 168.8, 25), fill(CE, "BUY", 65, 131.0, 1)]
+reset()
+t = call_trade(lots=65, hedge=False); t.entry_premium = 155.8
+main._journal_external_close(NS(ltp=HandKite(0).ltp, orders=lambda: dec1), t, main._trade_leg_specs(t)[0])
+r = journal()[-1]
+check("1 Dec case: exit is 131.00, not the 149.90 average", float(r["exit_premium"]) == 131.0 and abs(float(r["main_pnl"]) - (155.8 - 131.0) * 65) < 1, str(r))
+check("…and the day's realised P&L follows it", abs(main._day_realised_pnl - (155.8 - 131.0) * 65) < 1, str(main._day_realised_pnl))
+
+
+def priced(orders, qty, held=0):
+    leg = {"symbol": CE, "hedge_symbol": HSYM if held else None}
+    px, hpx, got, hgot = main._external_close_fills(NS(orders=lambda: orders), leg, datetime.now() - timedelta(minutes=60), qty, held)
+    return (None if px is None else round(px, 4)), (None if hpx is None else round(hpx, 4)), got, hgot
+
+
+two = [fill(CE, "BUY", 65, 140.0, 20), fill(CE, "BUY", 65, 130.0, 2)]
+check("closed in two pieces: both count", priced(two, 130) == (135.0, None, 130, 0), str(priced(two, 130)))
+check("order-book order does not matter", priced(two[::-1], 65) == (130.0, None, 65, 0) and priced(two, 65) == (130.0, None, 65, 0), str(priced(two[::-1], 65)))
+part = [fill(CE, "BUY", 130, 168.0, 25), fill(CE, "BUY", 65, 131.0, 1)]
+check("only the part of an older order that is still needed", priced(part, 130) == (149.5, None, 130, 0), str(priced(part, 130)))
+big = [fill(CE, "BUY", 65, 168.0, 25), fill(CE, "BUY", 195, 120.0, 1)]
+check("one bigger buy covers it: nothing older is mixed in", priced(big, 130) == (120.0, None, 130, 0), str(priced(big, 130)))
+check("fewer bought than the bot held: that quantity only", priced([fill(CE, "BUY", 65, 131.0, 1)], 130) == (131.0, None, 65, 0))
+ignored = [fill(CE, "BUY", 65, 99.0, 90), fill(CE, "BUY", 65, 98.0, 1, status="REJECTED"), fill(HSYM, "BUY", 65, 97.0, 1)]
+check("before the entry, not complete, or another option: ignored", priced(ignored, 65) == (None, None, 0, 0), str(priced(ignored, 65)))
+stamp = lambda mins: (datetime.now() - timedelta(minutes=mins)).strftime("%Y-%m-%d %H:%M:%S")
+resting = [fill(CE, "BUY", 65, 131.0, 40, exchange_update_timestamp=stamp(1)), fill(CE, "BUY", 65, 168.8, 10, exchange_update_timestamp=stamp(10))]
+check("a limit order placed early but filled last is the newest", priced(resting, 65) == (131.0, None, 65, 0), str(priced(resting, 65)))
+hedges = [fill(CE, "BUY", 65, 131.0, 1), fill(HSYM, "SELL", 65, 9.0, 30), fill(HSYM, "SELL", 130, 4.7, 1)]
+check("hedge: newest sells only, up to the hedge held", priced(hedges, 65, 130) == (131.0, 4.7, 65, 130), str(priced(hedges, 65, 130)))
+
 print("\n[18] the held count survives a restart; older saved state means 'same as the short'")
 import json as _json
 t = surplus(); main._save_state()

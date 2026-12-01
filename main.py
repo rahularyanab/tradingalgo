@@ -1697,11 +1697,28 @@ def _trade_leg_specs(trade: TradeState):
                  hedge_entry=trade.hedge_entry_premium, hedge_qty=trade.hedge_qty)]
 
 
-def _external_close_fills(kite, leg: dict, since: datetime):
-    """Average real fill prices of the orders that closed `leg` outside the
-    bot: BUY of the sold option and SELL of its hedge, completed after `since`
-    (the trade's entry time). Returns (exit_ltp, hedge_exit_ltp, qty, hedge_qty
-    sold) — None / 0 where nothing was found."""
+def _newest_fills(orders: list, symbol: Optional[str], side: str, want: int):
+    """(average price, quantity) of the most recent `side` fills in `symbol`, counting back only until `want` shares are
+    covered; (None, 0) if there are none. A resting order counts from when it filled, not from when it was placed."""
+    rows = [o for o in orders if o.get("tradingsymbol") == symbol and o.get("transaction_type") == side]
+    rows.sort(key=lambda o: str(o.get("exchange_update_timestamp") or o["order_timestamp"]), reverse=True)
+    got, value = 0, 0.0
+    for o in rows:
+        take = min(o.get("filled_quantity", 0), want - got)
+        if take > 0:
+            value += o["average_price"] * take
+            got += take
+    return (value / got, got) if got else (None, 0)
+
+
+def _external_close_fills(kite, leg: dict, since: datetime, qty: int, hedge_held: int):
+    """Real fill prices of the orders that closed `leg` outside the bot: the
+    NEWEST buys of the sold option up to `qty`, and the newest sells of its
+    hedge up to `hedge_held`, completed after `since` (the trade's entry time).
+    The user also trades by hand in this account, so older orders in the same
+    option are separate trades (1 Dec 2026: an unrelated 168.80 buy was averaged
+    into a 131.00 exit and journaled as 149.90). Returns (exit_ltp,
+    hedge_exit_ltp, qty, hedge_qty sold) — None / 0 where nothing was found."""
     try:
         orders = [o for o in kite.orders()
                   if o.get("status") == "COMPLETE" and o.get("order_timestamp")
@@ -1710,29 +1727,21 @@ def _external_close_fills(kite, leg: dict, since: datetime):
         logger.warning(f"Could not read orders to price an external close: {e}")
         return None, None, 0, 0
 
-    def _wavg(symbol, side):
-        os_ = [o for o in orders if o.get("tradingsymbol") == symbol and o.get("transaction_type") == side]
-        q = sum(o.get("filled_quantity", 0) for o in os_)
-        if not q:
-            return None, 0
-        return sum(o["average_price"] * o["filled_quantity"] for o in os_) / q, q
-
-    exit_px, qty = _wavg(leg["symbol"], "BUY")
+    exit_px, bought = _newest_fills(orders, leg["symbol"], "BUY", qty)
     hedge_px, hedge_sold = None, 0
     if leg.get("hedge_symbol"):
-        hedge_px, hedge_sold = _wavg(leg["hedge_symbol"], "SELL")
-    return exit_px, hedge_px, qty, hedge_sold
+        hedge_px, hedge_sold = _newest_fills(orders, leg["hedge_symbol"], "SELL", hedge_held)
+    return exit_px, hedge_px, bought, hedge_sold
 
 
 def _journal_external_close(kite, trade: TradeState, leg: dict):
     """The position was closed outside the bot (manual order). Journal it from
     the real fills — so P&L, the day's realised total and the audit trail are
     true — instead of the bot carrying a phantom trade."""
-    exit_px, hedge_px, filled, hedge_sold = _external_close_fills(kite, leg, trade.entry_time)
-    qty = min(filled, trade.lots) if filled else trade.lots
     held = _held(leg.get("hedge_qty", 0), trade.lots) if leg.get("hedge_symbol") else 0
-    hedge_sold = min(hedge_sold, held)
-    main_pnl  = (leg["entry"] - exit_px) * qty if exit_px is not None else 0.0
+    exit_px, hedge_px, filled, hedge_sold = _external_close_fills(kite, leg, trade.entry_time, trade.lots, held)
+    qty = filled or trade.lots
+    main_pnl = (leg["entry"] - exit_px) * qty if exit_px is not None else 0.0
     hedge_pnl = ((hedge_px - leg["hedge_entry"]) * hedge_sold
                  if hedge_px is not None and leg.get("hedge_entry") is not None else 0.0)
     still_hedged = (f"{leg['hedge_symbol']} x{held - hedge_sold}" if held > hedge_sold else "")
