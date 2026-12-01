@@ -170,7 +170,7 @@ def render(d: dict, day: date) -> bytes:
     g.text((48, 34), "THETA DESK", font=_font(26, True), fill=ACCENT)
     g.text((48 + 200, 38), f"Day report · {day:%a %-d %b %Y}", font=_font(22), fill=MUTED)
     g.text((48, 78), _rs(d["pnl"]), font=_font(72, True), fill=pnl_col)
-    g.text((52, 166), "Day P&L · Standard plan (3/2/1 lots) · real fills, before charges", font=_font(20), fill=MUTED)
+    g.text((52, 166), "Day P&L · Rule-based 3/2/1 plan; my own lot size may differ · before charges", font=_font(20), fill=MUTED)
 
     tiles = [("Return on margin", _pct(d["ret_margin"])), ("Return on capital", _pct(d["ret_capital"])),
              ("Margin utilised", _inr(d["margin_peak"]) + (f"  ({d['margin_peak'] / d['capital']:.0%})" if d["margin_peak"] else "")),
