@@ -135,6 +135,14 @@ def _guard(fn):
     return wrapped
 
 
+def _drop_mark() -> None:
+    """A P&L mark belongs to the position as it stood when it was taken. After an entry, add or exit it is wrong, so the
+    next snapshot reports "unknown" until the bot marks again (1 Dec 2026: the closed 10:00 trade's +5,453 was shown as
+    the open P&L of the trade entered at 12:15)."""
+    global _mark
+    _mark = None
+
+
 # ── public API (called from main.py) ─────────────────────────────────────────
 
 @_guard
@@ -145,6 +153,7 @@ def trade_entry(trade, spot: float, strangle: Optional[dict] = None, strength: O
     signal's grade (STRONG / MODERATE / STRANGLE): public posts size trades by it, not by the lots
     actually filled (which margin step-down and late-entry sizing can cut). `min_size` = the bot's
     "not green by 14:00" rule fired: public posts then show the minimum size (1 lot) too."""
+    _drop_mark()
     st = _load_state()
     if st.get("position"):
         logger.warning(f"signal_feed: entry while position {st['position']['id']} still open — replacing it")
@@ -185,6 +194,7 @@ def trade_entry(trade, spot: float, strangle: Optional[dict] = None, strength: O
 @_guard
 def trade_add(trade, lots_added_shares: int, legs_added: list) -> Optional[dict]:
     """Pyramid add filled. legs_added = [{leg, strike, price}] for each leg that was added to."""
+    _drop_mark()
     st = _load_state()
     pos = st.get("position")
     added = _lots(lots_added_shares)
@@ -205,6 +215,7 @@ def trade_add(trade, lots_added_shares: int, legs_added: list) -> Optional[dict]
 def trade_exit(trade, exit_price, pnl: float, reason: str, spot: float) -> Optional[dict]:
     """Some or all of the position was closed. Called from main._record_trade_exit, which every
     exit path goes through. `trade.lots` is the slice closed (shares)."""
+    _drop_mark()
     st = _load_state()
     pos = st.get("position")
     legs = _LEGS_OF.get(trade.action, ())

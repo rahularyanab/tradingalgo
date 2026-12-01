@@ -100,6 +100,8 @@ def build(events: list, margin_of: Optional[Callable] = None) -> dict:
                                "margin": margin, "hedged": bool(pos.get("hedge"))})
                 positions.pop(pid)
         elif t == "PNL_SNAPSHOT":
+            if ev.get("position_open") and ev.get("unrealised") is None:
+                continue                                      # open P&L unknown: not a point for the day's low / high
             open_rs = 0
             for pos in positions.values():
                 ov = F.open_value(pos, PLAN, ev.get("unrealised"))

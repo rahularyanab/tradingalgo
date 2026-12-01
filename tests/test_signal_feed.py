@@ -117,6 +117,49 @@ feed._mark["at"] = feed._now() - timedelta(minutes=45)
 feed.pnl_snapshot(2000.0, t)
 e = events()[-1]
 check("stale mark is reported as unknown, never as a number", e["unrealised"] is None and e["day_total"] is None, e)
+
+
+def unknown(e):
+    return e["unrealised"] is None and e["day_total"] is None and e["open_per_start_lot"] is None
+
+
+# 1 Dec 2026: closed at 12:00 with a mark of +5,453; the new 12:15 trade's snapshot showed that profit as ITS open P&L
+reset()
+t = directional(2)
+feed.trade_entry(t, 24300)
+feed.mark(5453.0, 24200)
+feed.trade_exit(t, 60.0, 5453.0, "SIGNAL_EXIT", 24200)
+t2 = directional(1, action="PUT_SELL")
+feed.trade_entry(t2, 24200)
+feed.pnl_snapshot(5453.0, t2)
+e = events()[-1]
+check("a closed trade's mark never becomes the next trade's open P&L", unknown(e), e)
+feed.mark(-120.0, 24190)
+feed.pnl_snapshot(5453.0, t2)
+e = events()[-1]
+check("…and the new trade's own mark is shown", e["unrealised"] == -120 and e["day_total"] == 5333, e)
+
+reset()
+feed.mark(5453.0, 24200)                       # a mark left over with no exit recorded before the next entry
+t2 = directional(1, action="PUT_SELL")
+feed.trade_entry(t2, 24200)
+feed.pnl_snapshot(0.0, t2)
+check("an entry starts with no mark, whatever was there before", unknown(events()[-1]), events()[-1])
+
+reset()
+t = directional(6)
+feed.trade_entry(t, 24300)
+feed.mark(9000.0, 24200)
+feed.trade_exit(replace(t, lots=4 * LOT), 60.0, 6000.0, "PROFIT_BOOK", 24200)
+t.lots = 2 * LOT
+feed.pnl_snapshot(6000.0, t)
+e = events()[-1]
+check("after a partial booking the old full-size mark is not counted again", unknown(e), e)
+feed.mark(3000.0, 24200)
+feed.trade_add(t, 4 * LOT, [{"leg": "CE", "strike": 24500, "price": 60.0}])
+feed.pnl_snapshot(6000.0, t)
+e = events()[-1]
+check("after adding lots the smaller-size mark is dropped too", unknown(e), e)
 reset()
 feed.pnl_snapshot(0.0, None)
 e = events()[-1]

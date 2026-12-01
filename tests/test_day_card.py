@@ -44,6 +44,7 @@ at(10, 30); t1 = cs(2, prem=167.80, hedge=27100, hprem=5.30, sl=26020); feed.tra
 at(11, 15); feed.mark(-400.0, 25930); feed.pnl_snapshot(0.0, t1)
 at(12, 0); feed.trade_exit(t1, 172.80, -812.0, "PROFIT_LOCK", 25935)
 at(12, 15); t2 = cs(2); feed.trade_entry(t2, 25945, strength="STRONG")
+feed.pnl_snapshot(-812.0, t2)          # no mark for the new trade yet: its open P&L is unknown, so no MTM point from it
 at(13, 15); feed.mark(6000.0, 25850); feed.pnl_snapshot(-812.0, t2)
 at(14, 0); feed.trade_exit(replace(t2, lots=LOT), 96.20, 5346.0, "PROFIT_BOOK", 25780)
 at(14, 45); t2.lots = LOT; feed.trade_exit(t2, 151.25, 1732.0, "PROFIT_LOCK", 25908)
