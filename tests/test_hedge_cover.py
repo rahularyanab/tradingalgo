@@ -244,5 +244,19 @@ check("profile instances (factor rule) also drop to 1 on a red day", late("CALL_
 main.LATE_ENTRY_LOTS = 2
 main._day_realised_pnl = 0.0
 
+print("\n[entry] a hedge BUY must show filled before anything is sold against it (1 and 3 Dec 2026: sold ~0.1 s later)")
+for fill_after in (0, 3):
+    b = Broker(fill_after=fill_after); setup(b); main.monitor.clear_trade()
+    ok, sold, hedge, err = main._enter_hedged(b, S, 46.9, H, 5.4, 260, "CALL SELL 26000")
+    check(f"hedge seen filled after {fill_after} unfilled read(s): sell goes only then", ok and b.log == [("BUY", H, 260), ("SELL", S, 260, "after-fill")], str(b.log))
+check("...and it waited while the book showed it unfilled", b.reads > 3 and main.time.slept > 0, str((b.reads, main.time.slept)))
+b = Broker(fill_after=None); setup(b); main.monitor.clear_trade()
+ok, sold, hedge, err = main._enter_hedged(b, S, 46.9, H, 5.4, 260, "CALL SELL 26000")
+check("a hedge never seen filled delays the sell by HEDGE_COVER_WAIT_SEC at most, never blocks it", ok and b.log[-1][:3] == ("SELL", S, 260)
+      and config.HEDGE_COVER_WAIT_SEC <= main.time.slept <= config.HEDGE_COVER_WAIT_SEC + 1, str((b.log, main.time.slept)))
+b = Broker(fill_after=2); setup(b); main.monitor.clear_trade()
+held, _ = main._top_up_hedge(b, OC(), "CE", H, 26400, 5.4, 130, 260, "add")
+check("adding lots: the hedge top-up is awaited too", held == 260 and b.reads > 2 and all(v == "COMPLETE" for v in b.book.values()), str((held, b.reads, b.book)))
+
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)

@@ -85,6 +85,8 @@ check("a refusal that left a position behind is not retried (would stack on the 
 att, tried = stepper(0)
 check("1 lot refused: one attempt, as before (nothing to reduce)", main._enter_with_stepdown(LOT, att, "X")[0] is False and tried == [1])
 
+main.ENTRY_MARGIN_RETRIES = 0           # sections [3]-[6] test the step-down on its own; [7] tests the same-size retry
+main.ENTRY_MARGIN_RETRY_SEC = 0
 print("\n[3] real scans against a fake broker that caps lots")
 random.seed(4)
 walk, px = [], SPOT - 150
@@ -273,6 +275,100 @@ check("strangle: a sold leg that cannot be bought back -> hedges KEPT to cover i
       and any("hedges KEPT" in a for a in alerts) and main.monitor.trade is None, str((b.log, alerts)))
 b = Broker({CE: 9, PE: 9}, buy_caps={HPE: 2}); run(hstrangle, b)
 check("strangle: second hedge refused at 4 -> first released, both bought at 2", main.monitor.trade.lots == 2 * LOT and b.net(HCE) == -2 and b.net(HPE) == -2, str(b.log))
+
+print("\n[7] a hedge that registers late: the SELL is retried at the SAME size before stepping down")
+main.ENTRY_MARGIN_RETRIES = config.ENTRY_MARGIN_RETRIES
+check("shipped default: 2 same-size retries", config.ENTRY_MARGIN_RETRIES == 2)
+naps = []
+_sleep = main.time.sleep
+main.time.sleep = lambda s: naps.append(s)
+
+
+class LateBroker(Broker):
+    """Refuses the first `late` SELLs for margin whatever their size — the hedge bought a moment ago is not counted yet."""
+    def __init__(self, late, caps=None):
+        super().__init__(caps or {})
+        inner, left = self.f.request, [late]
+
+        def req(method, url, headers=None, timeout=None, data=None):
+            if url.endswith("placeOrder"):
+                p = json.loads(data)
+                if p["transactiontype"] == "SELL" and p["tradingsymbol"] == CE and left[0] > 0:
+                    left[0] -= 1
+                    self.log.append((CE, "SELL", int(p["quantity"]) // LOT))
+                    return Resp({"status": False, "message": MARGIN_MSG, "errorcode": "AB4036", "data": None})
+            return inner(method, url, headers=headers, timeout=timeout, data=data)
+        self.f.request = req
+        self.client = make_client(self.f, paper=False)[0]
+
+
+ce_sells = lambda b: [n for s, side, n in b.log if s == CE and side == "SELL"]
+for late in (1, 2):
+    b = LateBroker(late); run(directional(3, True), b)
+    check(f"hedge counted after {late} refusal(s): sells {ce_sells(b)} -> the full 3 lots, pyramiding unchanged",
+          ce_sells(b) == [3] * (late + 1) and main.monitor.trade.lots == 3 * LOT and not main.monitor.trade.pyramid_disabled and not posts, str((b.log, posts)))
+b = Broker({CE: 2}); run(directional(3, True), b)
+check("a real shortage: two same-size retries, then the usual step-down", ce_sells(b) == [3, 3, 3, 2] and main.monitor.trade.lots == 2 * LOT, str(b.log))
+b = Broker({CE: 0}); run(directional(3, True), b)
+check("the retries are spent once per entry, not at every size", ce_sells(b) == [3, 3, 3, 2] and main.monitor.trade is None, str(ce_sells(b)))
+check("...and the hedge is bought once and sold back", [x[1:] for x in b.log if x[0] == HCE] == [("BUY", 3), ("SELL", 3)], str(b.log))
+b = Broker({CE: 2}); run(directional(3, False), b)
+check("a naked sell has no hedge to wait for: no same-size retry", ce_sells(b) == [3, 2], str(b.log))
+b = Broker({CE: 0}, other_error="Order rejected: price out of range"); run(directional(3, True), b)
+check("a refusal that is not about margin is still not retried", ce_sells(b) == [3], str(b.log))
+main.time.sleep = _sleep
+main.ENTRY_MARGIN_RETRIES = 0
+
+print("\n[8] a day already in loss: a new trade must fit the room left under the daily limit")
+main.MARGIN_STEP_LOTS, main.MARGIN_FLOOR_LOTS = OWNER_STEP
+today = datetime.now().date()
+
+
+def day(realised):
+    main._day_realised_pnl, main._day_profit_locked, main._day_pnl_reset_date, main._day_loss_alerted = realised, False, today, False
+    main._room_skip_alerted.clear()
+
+
+per_lot = 60 * config.PROTECTED_DELTA_EST * LOT            # the test signal's stop is 60 points away
+sold = lambda b: [n for s, side, n in b.log if s == CE and side == "SELL"]
+day(0.0); b = Broker({CE: 99}); run(directional(6, True), b)
+check("flat day: size untouched", sold(b) == [6] and not main.monitor.trade.pyramid_disabled, str(b.log))
+day(1500.0); b = Broker({CE: 99}); run(directional(6, True), b)
+check("green day: size untouched", sold(b) == [6], str(b.log))
+room_for_2 = -(config.DAILY_MAX_LOSS - 2.5 * per_lot)
+day(room_for_2); b = Broker({CE: 99}); run(directional(6, True), b)
+check("loss day with room for 2 lots: buys 2 hedge, sells 2, no pyramiding", sold(b) == [2] and [x[1:] for x in b.log if x[0] == HCE] == [("BUY", 2)]
+      and main.monitor.trade.lots == 2 * LOT and main.monitor.trade.pyramid_disabled, str(b.log))
+day(-100.0); b = Broker({CE: 99}); run(directional(1, True), b)
+check("a size that already fits is left alone", sold(b) == [1] and not main.monitor.trade.pyramid_disabled, str(b.log))
+day(-9614.0); b = Broker({CE: 99}); run(directional(6, True), b)
+check("3 Dec case (₹386 of room): NO order at all, no failed-entry count", b.log == [] and main.monitor.trade is None and entry_guard.count() == 0 and not alerts, str((b.log, alerts)))
+check("…and you are told once, in valid markdown", len([p for p in posts if "Trade skipped" in p]) == 1 and "₹386 left" in [p for p in posts if "Trade skipped" in p][0]
+      and all(p.count("*") % 2 == 0 and p.count("_") % 2 == 0 for p in posts), str(posts))
+posts.clear(); main.combine_signals = lambda **kw: directional(6, True); main._get_kite = lambda: b.client
+saved = ocmod._fetch_with_retry; ocmod._fetch_with_retry = lambda: (_ for _ in ()).throw(RuntimeError("NSE blocked"))
+main.run_scan(); ocmod._fetch_with_retry = saved
+check("the next scan with the same signal does not repeat the message", not [p for p in posts if "Trade skipped" in p] and b.log == [], str(posts))
+
+
+def sized(sig, realised):
+    day(realised); posts.clear()
+    out, pyr = main._apply_loss_room_sizing(sig, f0.spot, False)
+    return out, pyr
+
+
+s_ = FinalSignal(**{**strangle.__dict__, "strangle_lots": 4, "call_sl": f0.spot + 60, "put_sl": f0.spot - 120})
+out, pyr = sized(s_, -(config.DAILY_MAX_LOSS - 2.1 * (120 * config.PROTECTED_DELTA_EST * LOT)))
+check("strangle: the wider stop decides (2 lots a side)", out.strangle_lots == 2 and out.action == "STRANGLE" and pyr, str((out.strangle_lots, pyr)))
+p_ = FinalSignal(action="PUT_SELL", strength="STRONG", score=3, lots=6, strike=K, symbol=PE, premium=100.0, sl_spot_level=f0.spot - 150,
+                 expiry=EXP1.strftime("%d-%b-%Y"), spot_price=f0.spot)
+out, _p = sized(p_, -4901.0)
+check("put sell, 30 Nov-like: ₹5,099 of room and a 150-point stop -> skipped (1 lot risks ₹5,850)", out.action == "NO_SIGNAL" and out.lots == 0, str((out.action, out.lots)))
+main.LOSS_ROOM_SIZING = False
+out, pyr = sized(directional(6, True), -9614.0)
+check("switched off: untouched", out.lots == 6 and out.action == "CALL_SELL" and not pyr)
+main.LOSS_ROOM_SIZING = True
+day(0.0)
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)

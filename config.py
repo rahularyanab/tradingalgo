@@ -121,6 +121,19 @@ LOTS_STRANGLE      = 4            # each leg of a strangle (non-directional) —
 MARGIN_STEP_LOTS   = 2            # lots removed per retry
 MARGIN_FLOOR_LOTS  = 2            # the smallest size it will still try; refused at this size = no trade
 
+# ── A hedge that registers late (1 and 3 Dec 2026) ─────────────────
+# The SELL went ~0.1 s after the hedge BUY, Zerodha still asked the unhedged margin, and the bot stepped down for nothing.
+# Now it waits for the hedge to FILL (up to HEDGE_COVER_WAIT_SEC), and a margin refusal of the SELL is retried at the SAME
+# size before any step-down:
+ENTRY_MARGIN_RETRIES   = 2      # this many retries in all per entry...
+ENTRY_MARGIN_RETRY_SEC = 2      # ...this far apart
+
+# ── A day already in loss (3 Dec 2026) ─────────────────────────────
+# A trade opened with ₹386 left under -DAILY_MAX_LOSS was force-closed 10 minutes later. Once the day has booked a loss, a
+# new trade is cut until its estimated loss at the stop (stop distance x PROTECTED_DELTA_EST x lot size) fits the room left,
+# and skipped if not even 1 lot fits. The day's first trade and trades on a flat or green day are not affected.
+LOSS_ROOM_SIZING       = True
+
 # ── Pyramiding (scale into strength, never into weakness) ─────────
 # Never applied on entry — only added on top of an already-profitable
 # position, so the risk on fresh capital never changes from today's sizing.

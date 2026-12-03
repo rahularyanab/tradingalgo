@@ -66,6 +66,7 @@ from config import (
     DAILY_MAX_LOSS, REENTRY_COOLDOWN_CANDLES, MAX_SAME_DIR_REENTRIES,
     MAX_LOTS_DIRECTIONAL, MAX_LOTS_STRANGLE_LEG, LOW_PREMIUM_THRESHOLD, MARGIN_STEP_LOTS, MARGIN_FLOOR_LOTS,
     DAY_PROFIT_ARM_PNL, DAY_PROFIT_FLOOR, PROTECTED_MAX_LOTS, PROTECTED_DELTA_EST,
+    ENTRY_MARGIN_RETRIES, ENTRY_MARGIN_RETRY_SEC, LOSS_ROOM_SIZING,
     GUARD_INTERVAL_SECONDS, SETTINGS,
     LATE_ENTRY_HOUR, LATE_ENTRY_MIN, LATE_ENTRY_SIZE_FACTOR, LATE_ENTRY_LOTS,
     LATE_RED_DAY_LOTS,
@@ -422,10 +423,19 @@ def _model_pnl(main_pnl: float, hedge_entry, hedge_price, sold_qty: int) -> floa
     return main_pnl + (hedge_price - hedge_entry) * sold_qty
 
 
-def _sell_attempt(kite, symbol, premium):
-    """attempt(q) for _enter_with_stepdown: one SELL of q shares. A refused order leaves nothing behind."""
+def _sell_attempt(kite, symbol, premium, hedged: bool = False):
+    """attempt(q) for _enter_with_stepdown: one SELL of q shares. A refused order leaves nothing behind.
+    hedged=True: a hedge was just bought and Zerodha may not count it yet, so a margin refusal is retried at the same size
+    (ENTRY_MARGIN_RETRIES retries in all) before the size is stepped down."""
+    retries = [ENTRY_MARGIN_RETRIES if hedged else 0]
     def attempt(q):
         r = place_sell_order(kite, symbol, q, price=premium)
+        while not r.success and retries[0] > 0 and _is_margin_error(r.error):
+            retries[0] -= 1
+            logger.warning(f"{symbol}: margin refused {q // NIFTY_LOT_SIZE} lot(s) just after the hedge buy — "
+                           f"retrying the same size in {ENTRY_MARGIN_RETRY_SEC}s")
+            time.sleep(ENTRY_MARGIN_RETRY_SEC)
+            r = place_sell_order(kite, symbol, q, price=_fresh_ltp(kite, symbol) or premium)
         return r.success, r.error, True
     return attempt
 
@@ -544,17 +554,28 @@ def sell_pending_hedges(now: Optional[datetime] = None):
 
 
 def _buy_hedges(kite, hedges: list):
-    """attempt(q) buying every (symbol, price) hedge at q shares — all of them or none."""
+    """attempt(q) buying every (symbol, price) hedge at q shares — all of them or none. Returns only once the buys show
+    filled (or HEDGE_COVER_WAIT_SEC has passed), so the SELL that follows is margined against them."""
     def attempt(q):
-        bought = []
+        bought, placed = [], []
         for symbol, price in hedges:
             r = place_buy_order(kite, symbol, q, price=price)
             if not r.success:
                 released = [_release_hedge(kite, sym, q, px) for sym, px in bought]
                 return False, " | ".join([str(r.error)] + [note for _, note in released]), all(ok for ok, _ in released)
             bought.append((symbol, price))
+            placed.append((symbol, getattr(r, "order_id", None)))
+        for symbol, order_id in placed:
+            _await_hedge_fill(kite, symbol, order_id)
         return True, None, True
     return attempt
+
+
+def _await_hedge_fill(kite, symbol, order_id) -> None:
+    """Wait for a hedge BUY to fill before anything is sold against it. Never blocks an entry beyond HEDGE_COVER_WAIT_SEC."""
+    if order_id and not _wait_for_fill(kite, order_id):
+        logger.warning(f"Hedge BUY {symbol} not seen filled within {HEDGE_COVER_WAIT_SEC}s — carrying on; "
+                       f"margin may be refused until it fills")
 
 
 def _enter_hedged(kite, symbol, premium, hedge_sym, hedge_ltp, want: int, what: str):
@@ -571,7 +592,7 @@ def _enter_hedged(kite, symbol, premium, hedge_sym, hedge_ltp, want: int, what: 
     ok, hedge_qty, err = _enter_with_stepdown(want, _buy_hedges(kite, [(hedge_sym, hedge_ltp)]), f"{what} hedge")
     if not ok:
         return False, 0, 0, err
-    ok, qty, err = _enter_with_stepdown(hedge_qty, _sell_attempt(kite, symbol, premium), what, kept=hedge_qty)
+    ok, qty, err = _enter_with_stepdown(hedge_qty, _sell_attempt(kite, symbol, premium, hedged=True), what, kept=hedge_qty)
     if ok:
         return True, qty, hedge_qty, None
     return False, 0, 0, f"{err} | {_release_hedge(kite, hedge_sym, hedge_qty, hedge_ltp)[1]}"
@@ -588,6 +609,7 @@ def _top_up_hedge(kite, oc, opt_type: str, symbol, strike, entry, held: int, nee
     if not r.success:
         send_error_alert(f"{what}: could not buy {short} more of hedge {symbol} ({r.error}) — that part of the position is unhedged.")
         return held, entry
+    _await_hedge_fill(kite, symbol, getattr(r, "order_id", None))
     if entry is not None and price is not None:
         entry = (entry * held + price * short) / (held + short)
     return held + short, entry
@@ -777,6 +799,48 @@ def _late_red_day(now: Optional[datetime] = None) -> bool:
             and now.hour * 60 + now.minute >= LATE_ENTRY_HOUR * 60 + LATE_ENTRY_MIN)
 
 
+def _stop_distance(final, spot: float) -> float:
+    """Nifty points from here to the signal's stop (the wider side for a strangle)."""
+    if final.action == "CALL_SELL":
+        return (final.sl_spot_level or spot) - spot
+    if final.action == "PUT_SELL":
+        return spot - (final.sl_spot_level or spot)
+    return max((final.call_sl or spot) - spot, spot - (final.put_sl or spot))
+
+
+_room_skip_alerted: set = set()     # (date, action) already announced as skipped
+
+
+def _apply_loss_room_sizing(final, spot: float, pyramid_disabled: bool):
+    """Once today has booked a loss, shrink a NEW trade until its estimated loss at the stop fits the room left under
+    -DAILY_MAX_LOSS (mutates `final`); if not even 1 lot fits the trade is skipped (action becomes NO_SIGNAL). A trade
+    that was cut may not pyramid. No-op on a flat or green day."""
+    if not LOSS_ROOM_SIZING or _day_realised_pnl >= 0 or final.action not in ("CALL_SELL", "PUT_SELL", "STRANGLE"):
+        return final, pyramid_disabled
+    room    = DAILY_MAX_LOSS + _day_realised_pnl
+    per_lot = max(_stop_distance(final, spot), 1.0) * PROTECTED_DELTA_EST * NIFTY_LOT_SIZE
+    attr    = "strangle_lots" if final.action == "STRANGLE" else "lots"
+    cur     = getattr(final, attr)
+    new     = max(0, min(cur, int(room // per_lot)))
+    if new >= cur:
+        return final, pyramid_disabled
+    setattr(final, attr, new)
+    why = (f"day is ₹{-_day_realised_pnl:,.0f} down, ₹{max(room, 0):,.0f} left before the ₹{DAILY_MAX_LOSS:,} limit; "
+           f"1 lot risks about ₹{per_lot:,.0f} at its stop")
+    if new:
+        note = f"🧮 Loss room: sized {new} lot(s) instead of {cur} ({why})"
+    else:
+        note = f"⛔ Trade skipped: {final.action.replace('_', ' ')} — {why}"
+        key = (datetime.now().date(), final.action)
+        if key not in _room_skip_alerted:
+            _room_skip_alerted.add(key)
+            _post(note)
+        final.action = "NO_SIGNAL"
+    final.reasons.append(note)
+    logger.info(note)
+    return final, True
+
+
 def _apply_profit_lock_sizing(final, spot: float, pyramid_disabled: bool):
     """Shrink the signal's lot count in protected mode (mutates `final` so the
     Telegram signal message shows the size that is really being traded) and
@@ -784,16 +848,9 @@ def _apply_profit_lock_sizing(final, spot: float, pyramid_disabled: bool):
     if not _day_profit_locked or final.action not in ("CALL_SELL", "PUT_SELL", "STRANGLE"):
         return final, pyramid_disabled
 
-    if final.action == "CALL_SELL":
-        dist = (final.sl_spot_level or spot) - spot
-    elif final.action == "PUT_SELL":
-        dist = spot - (final.sl_spot_level or spot)
-    else:
-        dist = max((final.call_sl or spot) - spot, spot - (final.put_sl or spot))
-
     attr = "strangle_lots" if final.action == "STRANGLE" else "lots"
     cur  = getattr(final, attr)
-    new  = _protected_lots(cur, dist)
+    new  = _protected_lots(cur, _stop_distance(final, spot))
     if new != cur:
         setattr(final, attr, new)
         note = f"🔒 Profit-lock mode: sized {new} lot(s) instead of {cur} (day banked ₹{_day_realised_pnl:,.0f})"
@@ -1465,6 +1522,8 @@ def _enter_strangle(kite, signal, qty: int, spot: float, oc, pyramid_disabled: b
             send_error_alert(f"Strangle entry failed: {err}")
             _entry_failed(f"strangle entry failed: {err}")
             return False
+        if ENTRY_MARGIN_RETRIES:
+            time.sleep(ENTRY_MARGIN_RETRY_SEC)              # a strangle can't cheaply retry a leg: give the margin a moment
     left_open = []                                          # sold legs that could not be bought back
 
     def attempt(q):
@@ -2677,6 +2736,7 @@ def run_scan():
             if _late_red_day():
                 pyramid_disabled_flag = True        # red by the cut-off: minimum size, no scaling up either
             final, pyramid_disabled_flag = _apply_profit_lock_sizing(final, spot, pyramid_disabled_flag)
+            final, pyramid_disabled_flag = _apply_loss_room_sizing(final, spot, pyramid_disabled_flag)
 
             # Same-direction re-entry control after a SIGNAL_EXIT: cool down for a
             # few candles, then allow back only on a fresh STRONG (3/3) signal,
