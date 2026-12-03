@@ -84,7 +84,7 @@ from signals.position_manager import (
     evaluate_position, StrangleLegState, ManagementDecision,
     EXIT_CE_LEG, EXIT_PE_LEG, EXIT_FULL,
     REVERSE_CALL_SELL, REVERSE_PUT_SELL, SWITCH_STRANGLE, HOLD,
-    PROFIT_BOOK, PYRAMID_ADD,
+    PROFIT_BOOK, PYRAMID_ADD, trailing_lock,
 )
 from signals.trade_monitor import TradeMonitor, TradeState
 from strategy.option_signal import analyse_option_signal
@@ -2001,9 +2001,10 @@ def guard_check():
     """
     Runs every GUARD_INTERVAL_SECONDS while a trade is open. Between the
     15-minute scans it (1) reconciles with the broker, (2) acts on a spot move
-    through the SL, and (3) enforces the day floor (-DAILY_MAX_LOSS, or the
-    profit-lock floor once armed). Cheap calls only; the heavy exit path (the
-    same code the scans use) runs only when a trigger actually fires.
+    through the SL, (3) enforces the day floor (-DAILY_MAX_LOSS, or the
+    profit-lock floor once armed) and (4) runs the trailing profit lock of a
+    directional trade. Cheap calls only; the heavy exit path (the same code the
+    scans use) runs only when a trigger actually fires.
     """
     trade = monitor.trade
     if trade is None or not _is_market_open():
@@ -2026,9 +2027,16 @@ def guard_check():
                 return
             _feed.mark(unrealised, spot)
             total_today = _day_realised_pnl + unrealised
-            if total_today > _day_floor():
-                return
-            decision = _floor_breach_decision(total_today, unrealised)
+            if total_today <= _day_floor():
+                decision = _floor_breach_decision(total_today, unrealised)
+            else:
+                # Every minute, not only at scans (3 Dec: profit peaked between two scans and the lock never saw it).
+                peak = trade.peak_unrealised
+                decision = trailing_lock(trade, cur)
+                if trade.peak_unrealised != peak:
+                    _save_state()
+                if decision is None:
+                    return
 
         trade_oc = _fetch_oc_for_trade(kite, trade.expiry)
         if trade_oc is None:
@@ -2037,7 +2045,8 @@ def guard_check():
                 _guard_alerted.add(key)
                 send_error_alert(
                     f"🚨 Guard: {trade.action} {trade.strike} needs to exit "
-                    f"({'SL crossed' if sl_crossed else 'day floor hit'}) but the matching option chain "
+                    f"({'SL crossed' if sl_crossed else 'profit lock' if decision.reason.startswith('Trailing') else 'day floor hit'}) "
+                    f"but the matching option chain "
                     f"could not be fetched — retrying every minute."
                 )
             return
@@ -2349,7 +2358,12 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                     _held(trade.hedge_qty, trade.lots), trade.lots + add_qty, "Pyramid add")
             old_qty = trade.lots
             new_qty = old_qty + add_qty
-            monitor.trade.entry_premium = (trade.entry_premium * old_qty + add_prem * add_qty) / new_qty
+            blended = (trade.entry_premium * old_qty + add_prem * add_qty) / new_qty
+            # The profit lock's high-water mark is measured FROM THE ENTRY. A blended entry moves that origin, so measure the
+            # same best price from the new one — otherwise the "give-back" is the blending itself and the lock fires right
+            # after every add.
+            monitor.trade.peak_unrealised = max(0.0, trade.peak_unrealised - (trade.entry_premium - blended) * trade.entry_lots)
+            monitor.trade.entry_premium = blended
             monitor.trade.lots = new_qty
             monitor.trade.pyramid_confirm_count = 0
             _feed.trade_add(monitor.trade, add_qty, [{"leg": opt_type, "strike": trade.strike, "price": add_prem}])

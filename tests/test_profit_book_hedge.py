@@ -383,6 +383,75 @@ check("the alert names the next check, not always the last", nxt == ["15:19", "1
 check("no entry can follow the flatten", main.FORCE_EXIT_HOUR * 60 + main.FORCE_EXIT_MIN < 15 * 60 + 15
       and main.STRANGLE_CUTOFF_HOUR * 60 + main.STRANGLE_CUTOFF_MIN < 15 * 60 + 15)
 
+print("\n[20] the trailing profit lock runs in the every-minute guard")
+PRICE = [149.37]
+main._reconcile_open_trade = lambda kite: "OK"
+main.get_current_nifty_price = lambda kite: 22500.0
+main._sl_crossed = lambda trade, spot: False
+main._leg_ltps = lambda kite, trade: (PRICE[0], None, None)
+main._fetch_oc_for_trade = lambda kite, expiry, oc_nearest=None: oc(call={22600: PRICE[0], 23200: 4.0})
+
+
+def guard(price):
+    PRICE[0] = price
+    main.guard_check()
+
+
+def fresh(lots=195):
+    reset()
+    return call_trade(lots=lots)
+
+
+at_profit = lambda t, rs: t.entry_premium - rs / t.entry_lots          # the option price at which the trade shows Rs `rs`
+t = fresh(); guard(at_profit(t, 2900)); guard(at_profit(t, 500))
+check("below Rs 3,000 the lock is not armed: no exit however much is given back", not ORDERS and main.monitor.trade is t and abs(t.peak_unrealised - 2900) < 1, str((ORDERS, t.peak_unrealised)))
+t = fresh(); guard(at_profit(t, 4800))
+saved = __import__("json").loads(main._STATE_FILE.read_text())["trade"]
+check("the high-water mark is taken between scans and saved for a restart", abs(t.peak_unrealised - 4800) < 1 and abs(saved["peak_unrealised"] - 4800) < 1 and not ORDERS, str((t.peak_unrealised, saved.get("peak_unrealised"))))
+guard(at_profit(t, 3200))
+check("a smaller dip than 35% holds (floor Rs 3,120)", not ORDERS and main.monitor.trade is t)
+guard(at_profit(t, 2850))
+check("35% given back: the guard exits the whole trade, hedge included", ORDERS == [("BUY", "NIFTY26O1922600CE", 195), ("SELL", HSYM, 195)] and main.monitor.trade is None, str(ORDERS))
+check("journaled and tagged as a profit lock", journal()[-1]["exit_reason"] == "PROFIT_LOCK" and float(journal()[-1]["main_pnl"]) > 2700, str(journal()[-1:]))
+
+print("\n[21] after 2 of 3 lots are booked, the last lot keeps the same lock")
+t = fresh(); guard(at_profit(t, 10500))
+main._handle_management_decision(decision(2), t, 22580.0, None, None, None, oc(call={22600: PRICE[0], 23200: 4.0}), None)
+t = main.monitor.trade; ORDERS.clear()
+check("1 lot left, mark and original size unchanged", t.lots == 65 and t.entry_lots == 195 and abs(t.peak_unrealised - 10500) < 1, str((t.lots, t.entry_lots, t.peak_unrealised)))
+guard(at_profit(t, 7000))
+check("a third of the best move given back: still held (floor is 65% of the peak)", not ORDERS)
+guard(at_profit(t, 6800))
+check("35% given back: the last lot is closed with all the hedge", ORDERS == [("BUY", "NIFTY26O1922600CE", 65), ("SELL", HSYM, 195)] and main.monitor.trade is None, str(ORDERS))
+
+print("\n[22] adding lots does not trip the lock by itself")
+t = fresh(260); guard(at_profit(t, 6500)); price = PRICE[0]
+main._paused_now = lambda: False
+main._handle_management_decision(main.ManagementDecision(action=main.PYRAMID_ADD, lots=4, reason="cushioned", score=3), t, 22500.0, None, None, None, oc(call={22600: price, 23200: 4.0}), None)
+t = main.monitor.trade; ORDERS.clear()
+check("the mark is re-measured from the blended entry (half, for 4 added to 4)", t.lots == 520 and abs(t.peak_unrealised - 3250) < 1, str((t.lots, t.peak_unrealised)))
+guard(price)
+check("the next minute at the same price: still in the trade", not ORDERS and main.monitor.trade is t, str(ORDERS))
+guard(t.entry_premium - (t.peak_unrealised * 0.64) / t.entry_lots)
+check("a real 35% give-back from the new entry still exits all 8 lots", ORDERS and ORDERS[0] == ("BUY", "NIFTY26O1922600CE", 520) and main.monitor.trade is None, str(ORDERS))
+
+print("\n[23] the day floor still comes first, and strangles have no trailing lock")
+t = fresh(); main._day_realised_pnl = -9800.0; guard(at_profit(t, -400))
+check("daily loss limit: still the daily-loss breaker", journal()[-1]["exit_reason"] == "DAILY_LOSS_BREAKER", str(journal()[-1:]))
+reset(); st = strangle()
+main._leg_ltps = lambda kite, trade: (None, 10.0, 10.0)
+main.guard_check(); main._leg_ltps = lambda kite, trade: (None, 120.0, 120.0); ORDERS.clear(); main.guard_check()
+check("a strangle is left to the scans, as before", main.monitor.trade is st and not ORDERS and st.peak_unrealised == 0, str((ORDERS, st.peak_unrealised)))
+
+print("\n[24] the 15-minute scan still applies the same lock")
+import signals.position_manager as PM
+_bull, _bear = PM.bullish_score, PM.bearish_score
+PM.bullish_score = PM.bearish_score = lambda tl, rsi, opt: (0, [])
+t = fresh(); t.peak_unrealised = 4800.0
+d = main.evaluate_position(trade=t, tl=None, rsi=None, opt=None, current_ltp=at_profit(t, 3000))
+check("scan: armed peak, 35% given back -> full exit with the lock's reason", d.action == main.EXIT_FULL and d.reason.startswith("Trailing profit lock"), str((d.action, d.reason)))
+PM.bullish_score, PM.bearish_score = _bull, _bear
+
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
     print("FAILED:", FAIL)

@@ -165,6 +165,36 @@ def _book_lots(current_lot_count: int) -> int:
     return min(PROFIT_BOOK_STEP_LOTS, current_lot_count - 1)
 
 
+def trailing_lock(trade: TradeState, current_ltp: Optional[float]) -> Optional[ManagementDecision]:
+    """The trailing profit lock of a directional trade: updates the high-water mark and returns the exit once an armed
+    peak (>= PROFIT_LOCK_ARM_PNL) has given back PROFIT_LOCK_GIVEBACK_PCT. None for a strangle or without a price.
+
+    Both figures are measured at entry_lots, not the live (booked-down / pyramided-up) trade.lots, so a change of size
+    does not distort the mark — and whatever lots are LEFT after profit booking are covered by the same lock. It
+    catches a trade that was comfortably in profit but never reached the booking ladder, then round-tripped."""
+    if trade.action not in ("CALL_SELL", "PUT_SELL") or current_ltp is None:
+        return None
+    tracked = (trade.entry_premium - current_ltp) * trade.entry_lots
+    if tracked > trade.peak_unrealised:
+        trade.peak_unrealised = tracked
+    if trade.peak_unrealised < PROFIT_LOCK_ARM_PNL:
+        return None
+    giveback_floor = trade.peak_unrealised * (1 - PROFIT_LOCK_GIVEBACK_PCT)
+    if tracked > giveback_floor:
+        return None
+    held = ("" if trade.lots == trade.entry_lots else
+            f", measured on the original {trade.entry_lots // NIFTY_LOT_SIZE} lot(s); closing the {trade.lots // NIFTY_LOT_SIZE} held")
+    return ManagementDecision(
+        action=EXIT_FULL,
+        reason=(
+            f"Trailing profit lock: unrealised ₹{tracked:,.0f} retraced from peak "
+            f"₹{trade.peak_unrealised:,.0f} (floor ₹{giveback_floor:,.0f}, "
+            f"{int(PROFIT_LOCK_GIVEBACK_PCT*100)}% giveback{held}) — exiting to protect gains"
+        ),
+        score=0,
+    )
+
+
 def evaluate_position(
     trade:                   TradeState,
     tl:                      TrendlineResult,
@@ -328,36 +358,10 @@ def evaluate_position(
 
         return ManagementDecision(action=HOLD, reason="Strangle — no actionable signal change.", score=0)
 
-    # ── Track peak unrealised profit (at entry lot size) ───────────
-    # Tracked at entry_lots rather than the live (booked-down/pyramided-up)
-    # trade.lots, so a lot-count change doesn't distort the high-water mark.
-    if trade.action in ("CALL_SELL", "PUT_SELL") and current_ltp is not None:
-        tracked_unrealised = (trade.entry_premium - current_ltp) * trade.entry_lots
-        if tracked_unrealised > trade.peak_unrealised:
-            trade.peak_unrealised = tracked_unrealised
-
-    # ── Trailing profit lock — protect gains once they've meaningfully retraced ──
-    # Arms once unrealised has ever reached PROFIT_LOCK_ARM_PNL; once armed, a
-    # retrace of PROFIT_LOCK_GIVEBACK_PCT from that peak exits immediately. This
-    # catches a trade that was comfortably in profit but never crossed the
-    # profit-booking ladder below, then round-tripped into a loss.
-    if (
-        trade.action in ("CALL_SELL", "PUT_SELL")
-        and current_ltp is not None
-        and trade.peak_unrealised >= PROFIT_LOCK_ARM_PNL
-    ):
-        current_unrealised_tracked = (trade.entry_premium - current_ltp) * trade.entry_lots
-        giveback_floor = trade.peak_unrealised * (1 - PROFIT_LOCK_GIVEBACK_PCT)
-        if current_unrealised_tracked <= giveback_floor:
-            return ManagementDecision(
-                action=EXIT_FULL,
-                reason=(
-                    f"Trailing profit lock: unrealised ₹{current_unrealised_tracked:,.0f} retraced from peak "
-                    f"₹{trade.peak_unrealised:,.0f} (floor ₹{giveback_floor:,.0f}, "
-                    f"{int(PROFIT_LOCK_GIVEBACK_PCT*100)}% giveback) — exiting to protect gains"
-                ),
-                score=0,
-            )
+    # ── Trailing profit lock (also run every minute by main.guard_check) ──
+    locked = trailing_lock(trade, current_ltp)
+    if locked is not None:
+        return locked
 
     # ── Profit-booking ladder (CALL SELL / PUT SELL) ───────────────
     # Uses the REAL current position (current lots, not entry_lots) — this is
