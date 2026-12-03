@@ -452,6 +452,56 @@ d = main.evaluate_position(trade=t, tl=None, rsi=None, opt=None, current_ltp=at_
 check("scan: armed peak, 35% given back -> full exit with the lock's reason", d.action == main.EXIT_FULL and d.reason.startswith("Trailing profit lock"), str((d.action, d.reason)))
 PM.bullish_score, PM.bearish_score = _bull, _bear
 
+print("\n[25] the trailing-lock exit is checked for a fill, without touching a short of your own")
+CE = "NIFTY26O1922600CE"
+CHASED = []
+main.place_buy_limit_exact = lambda kite, sym, qty, price, product="NRML", exchange=None: (CHASED.append(("NEW", sym, qty)) or NS(success=True, error=None, order_id=f"C{len(CHASED)}"))
+main.modify_order_price = lambda kite, order, price: (CHASED.append(("MODIFY", order["order_id"], order.get("pending_quantity"))) or NS(success=True, error=None))
+main._is_market_open = lambda: True
+main._leg_ltps = lambda kite, trade: (PRICE[0], None, None)        # section [23] left the strangle prices in
+
+
+class Book:
+    def __init__(self): self.short, self.book = 0, []
+    def positions(self): return {"net": [{"tradingsymbol": CE, "quantity": -self.short}]}
+    def orders(self): return self.book
+    def ltp(self, keys): return {k: {"last_price": 130.0} for k in keys}
+
+
+def order(oid, status, filled, pending=0):
+    return {"order_id": oid, "tradingsymbol": CE, "transaction_type": "BUY", "status": status, "filled_quantity": filled,
+            "pending_quantity": pending, "quantity": filled + pending, "price": 132.0}
+
+
+def locked_exit(accepted=True):
+    """A guard-driven trailing exit of 3 lots whose buy-back is order B1; returns the fake broker used by the fill check."""
+    t = fresh(); main._get_kite = lambda: object(); guard(at_profit(t, 4800))
+    main.place_buy_order = lambda kite, sym, qty, product="NRML", price=None, exchange=None: (ORDERS.append(("BUY", sym, qty)) or NS(success=accepted, error=None if accepted else "rejected", order_id="B1" if accepted else None))
+    main._exit_verify.clear(); guard(at_profit(t, 2800))
+    broker = Book(); CHASED.clear(); POSTS.clear(); ERRS.clear()
+    main._get_kite = lambda: broker
+    return broker
+
+
+later = lambda s=60: main.verify_exit_fills(datetime.now() + timedelta(seconds=s))
+b = locked_exit()
+check("the profit-lock exit is queued for a fill check, following its own order", len(main._exit_verify) == 1 and main._exit_verify[0]["kind"] == "Trailing-lock exit"
+      and main._exit_verify[0]["order_ids"] == ["B1"] and main._exit_verify[0]["qty"] == 195, str(main._exit_verify))
+b.short, b.book = 0, [order("B1", "COMPLETE", 195)]; later()
+check("filled: one confirmation, no orders", not CHASED and not main._exit_verify and any("Trailing-lock exit verified" in p and md_ok(p) for p in POSTS), str((CHASED, POSTS)))
+b = locked_exit(); b.short, b.book = 130, [order("B1", "COMPLETE", 195)]; later()
+check("filled, but you hold your own short in the same option: it is NOT bought back", not CHASED and not main._exit_verify and not ERRS and any("left alone" in p and md_ok(p) for p in POSTS), str((CHASED, POSTS, ERRS)))
+b = locked_exit(); b.short, b.book = 195, [order("B1", "OPEN", 0, 195)]; later()
+check("still resting: the same order is re-priced and you are alerted", CHASED == [("MODIFY", "B1", 195)] and len(main._exit_verify) == 1 and ERRS and "NOT filled" in ERRS[0], str((CHASED, ERRS)))
+b = locked_exit(); b.short, b.book = 260, [order("B1", "OPEN", 65, 130)]; later()
+check("part filled, plus your own short: only the bot's remaining 2 lots are chased", CHASED == [("MODIFY", "B1", 130)], str(CHASED))
+b = locked_exit(); b.short, b.book = 195, [order("B1", "REJECTED", 0)]; later()
+check("rejected by the exchange: a new buy-back for the bot's quantity", CHASED == [("NEW", CE, 195)] and main._exit_verify[0]["order_ids"] == ["B1", "C1"], str((CHASED, main._exit_verify)))
+b.short, b.book = 130, [order("B1", "REJECTED", 0), order("C1", "COMPLETE", 195)]; CHASED.clear(); later(120)
+check("...once that fills the check ends, and your own short is left alone", not CHASED and not main._exit_verify, str((CHASED, main._exit_verify)))
+b = locked_exit(accepted=False); b.short = 195; later()
+check("buy-back refused outright: the check places it", CHASED == [("NEW", CE, 195)], str(CHASED))
+
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
     print("FAILED:", FAIL)

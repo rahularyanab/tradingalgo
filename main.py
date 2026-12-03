@@ -265,8 +265,10 @@ def _record_trade_exit(
     exit_reason: str,
     exit_detail: Optional[str] = None,
     model_pnl: Optional[float] = None,
+    cover=None,
 ):
     """Append trade to CSV journal and send Telegram record.
+    cover: the buy-back's OrderResult, so a stop exit's fill check can follow the bot's own order.
     model_pnl: what the public signal feed reports (see _model_pnl); the journal and the day's total use what really happened."""
     # Accumulate today's realised P&L for the DAILY_MAX_LOSS breaker. The day
     # rollover reset lives in run_scan(), so here we only add.
@@ -313,7 +315,7 @@ def _record_trade_exit(
     # A stop was sent to the broker — "accepted" is not "filled". Have the next
     # fill check confirm the sold leg is really gone (verify_exit_fills).
     if exit_reason in _STOP_EXIT_TAGS:
-        _register_exit_verify(exit_reason, trade)
+        _register_exit_verify(exit_reason, trade, cover)
 
 
 def _buy_price(oc, opt_type: str, strike: int) -> Optional[float]:
@@ -350,7 +352,7 @@ _ext_close_strikes: dict = {}    # trade key -> consecutive checks that found it
 _guard_alerted: set = set()      # one-shot alert keys for the intra-scan guard (avoids a message per minute)
 _eod_verify: list = []         # legs the EOD flatten just tried to close — checked against the broker by verify_eod_flatten()
 _exit_verify: list = []        # stop-type exits (SL / day floor) awaiting a broker fill check — see verify_exit_fills()
-_STOP_EXIT_TAGS = {"SL_HIT", "DAILY_LOSS_BREAKER", "DAY_PROFIT_LOCK"}   # full exits that must be verified as filled
+_STOP_EXIT_TAGS = {"SL_HIT", "DAILY_LOSS_BREAKER", "DAY_PROFIT_LOCK", "PROFIT_LOCK"}   # full exits that must be verified as filled
 
 
 _pause_reminded_date = None
@@ -1288,7 +1290,7 @@ def _why_still_short(orders: list, symbol: str) -> str:
     return "no exit order found"
 
 
-def _chase_exit(kite, symbol: str, qty_cap: int, attempt: int, orders: list, live_qty: int):
+def _chase_exit(kite, symbol: str, qty_cap: int, attempt: int, orders: list, live_qty: int, placed: Optional[list] = None):
     """
     Re-price an exit that did not fill. Returns (acted: bool, text: str).
 
@@ -1339,21 +1341,28 @@ def _chase_exit(kite, symbol: str, qty_cap: int, attempt: int, orders: list, liv
             return False, f"could not re-price the resting exit: {failed[0]}"
         if pending < need:                                  # part of it already filled / order smaller than needed
             extra = place_buy_limit_exact(kite, symbol, need - pending, price)
+            if extra.success and placed is not None and extra.order_id:
+                placed.append(str(extra.order_id))
             text += f" and bought the remaining {need - pending}" if extra.success else f"; remaining {need - pending} FAILED: {extra.error}"
         return True, text
 
     r = place_buy_limit_exact(kite, symbol, need, price)
     if r.success:
+        if placed is not None and r.order_id:
+            placed.append(str(r.order_id))
         return True, f"placed a new exit BUY {need} @ ₹{price:.2f} ({n}, market {ltp})"
     return False, f"new exit order FAILED: {r.error}"
 
 
-def _register_exit_verify(tag: str, trade: TradeState):
-    """Queue a stop-type exit (SL / day floor) for a broker fill check."""
+def _register_exit_verify(tag: str, trade: TradeState, cover=None):
+    """Queue a stop-type exit (SL / day floor / trailing lock) for a broker fill check."""
     if not trade.symbol or not trade.lots:
         return
-    kind = {"SL_HIT": "SL exit", "DAILY_LOSS_BREAKER": "Daily-loss exit", "DAY_PROFIT_LOCK": "Profit-lock exit"}.get(tag, tag)
+    kind = {"SL_HIT": "SL exit", "DAILY_LOSS_BREAKER": "Daily-loss exit", "DAY_PROFIT_LOCK": "Profit-lock exit",
+            "PROFIT_LOCK": "Trailing-lock exit"}.get(tag, tag)
+    order_id = getattr(cover, "order_id", None) if cover is not None and cover.success else None
     _exit_verify.append(dict(
+        order_ids=[str(order_id)] if order_id else [],          # the bot's own buy-backs, including any re-placed by the chase
         kind=kind, symbol=trade.symbol, hedge=trade.hedge_symbol, qty=trade.lots,
         label=trade.action.replace("_", " ") + f" {trade.strike}", t=datetime.now(), alerts=0, last_alert=None,
     ))
@@ -1363,10 +1372,13 @@ def verify_exit_fills(now: Optional[datetime] = None):
     """
     Same "accepted != filled" check as the EOD flatten, for stop-type exits.
     Runs every minute; looks at each queued exit once it is
-    EXIT_VERIFY_DELAY_SEC old. Flat → one-line confirmation. Still short →
-    alert naming the leg and why, repeated every EXIT_VERIFY_REALERT_MIN until
-    it fills or EXIT_VERIFY_GIVE_UP_MIN passes. ALERT ONLY — places no orders.
-    Silent when nothing is queued.
+    EXIT_VERIFY_DELAY_SEC old. Filled → one-line confirmation. Not filled →
+    the exit is re-priced (_chase_exit) and you are alerted, repeated every
+    EXIT_VERIFY_REALERT_MIN until it fills or EXIT_VERIFY_GIVE_UP_MIN passes.
+    "Filled" means the account is no longer short, OR the bot's own buy-back
+    orders have filled its quantity: the user also trades by hand, and a short
+    of theirs in the same option must not be bought back. Silent when nothing
+    is queued.
     """
     global _exit_verify
     if not _exit_verify:
@@ -1389,18 +1401,19 @@ def verify_exit_fills(now: Optional[datetime] = None):
     for e in due:
         age_min = (now - e["t"]).total_seconds() / 60
         q = live.get(e["symbol"], 0)
-        if q >= 0:                                   # sold leg is gone
-            if e["alerts"]:
-                _post(f"✅ *{e['kind']} now filled* — {e['label']} is flat at the broker.")
-            else:
-                _post(f"✅ *{e['kind']} verified* — {e['label']} is flat at the broker.")
+        own = e.setdefault("order_ids", [])
+        filled = sum(int(o.get("filled_quantity", 0) or 0) for o in orders if str(o.get("order_id")) in own)
+        if q >= 0 or filled >= e["qty"]:             # sold leg is gone, or the bot's own buy-backs have filled
+            state = "is flat at the broker" if q >= 0 else (
+                f"has been bought back. The account is still short {abs(q)} in {e['symbol']}: that is not the bot's, so it is left alone")
+            _post(f"✅ *{e['kind']} {'now filled' if e['alerts'] else 'verified'}* — {e['label']} {state}.")
             _exit_verify.remove(e)
             continue
 
         giving_up = age_min >= EXIT_VERIFY_GIVE_UP_MIN
         acted, chase_text = False, ""
         if not giving_up:
-            acted, chase_text = _chase_exit(kite, e["symbol"], e["qty"], e.get("chases", 0), orders, q)
+            acted, chase_text = _chase_exit(kite, e["symbol"], e["qty"] - filled, e.get("chases", 0), orders, q, placed=own)
             if acted:
                 e["chases"] = e.get("chases", 0) + 1
         due_alert = (acted or e["last_alert"] is None
@@ -1600,6 +1613,7 @@ def _check_sl_hit(kite, trade: TradeState, spot: float, oc=None) -> bool:
         if legs.ce_active:
             sd = oc.call_data.get(legs.ce_strike) if oc else None
             ce_exit_ltp = sd.ltp if sd and sd.ltp > 0 else None
+            cover = None
             try:
                 ep = _buy_price(oc, "CE", legs.ce_strike) if oc else None
                 cover = place_buy_order(kite, legs.ce_symbol, trade.lots, price=ep)
@@ -1630,12 +1644,13 @@ def _check_sl_hit(kite, trade: TradeState, spot: float, oc=None) -> bool:
                 hedge_entry_premium=legs.hedge_ce_entry_premium,
             )
             _record_trade_exit(ce_leg_trade, ce_exit_ltp, hedge_ce_exit_ltp, ce_main_pnl, ce_hedge_pnl,
-                                ce_main_pnl + ce_hedge_pnl, spot, "SL_HIT",
+                                ce_main_pnl + ce_hedge_pnl, spot, "SL_HIT", cover=cover,
                                 model_pnl=_model_pnl(ce_main_pnl, legs.hedge_ce_entry_premium, hedge_ce_exit_ltp, trade.lots))
 
         if legs.pe_active:
             sd = oc.put_data.get(legs.pe_strike) if oc else None
             pe_exit_ltp = sd.ltp if sd and sd.ltp > 0 else None
+            cover = None
             try:
                 ep = _buy_price(oc, "PE", legs.pe_strike) if oc else None
                 cover = place_buy_order(kite, legs.pe_symbol, trade.lots, price=ep)
@@ -1666,7 +1681,7 @@ def _check_sl_hit(kite, trade: TradeState, spot: float, oc=None) -> bool:
                 hedge_entry_premium=legs.hedge_pe_entry_premium,
             )
             _record_trade_exit(pe_leg_trade, pe_exit_ltp, hedge_pe_exit_ltp, pe_main_pnl, pe_hedge_pnl,
-                                pe_main_pnl + pe_hedge_pnl, spot, "SL_HIT",
+                                pe_main_pnl + pe_hedge_pnl, spot, "SL_HIT", cover=cover,
                                 model_pnl=_model_pnl(pe_main_pnl, legs.hedge_pe_entry_premium, hedge_pe_exit_ltp, trade.lots))
 
         pnl_emoji    = "✅" if total_pnl >= 0 else "❌"
@@ -1692,6 +1707,7 @@ def _check_sl_hit(kite, trade: TradeState, spot: float, oc=None) -> bool:
     exit_ltp       = None
     hedge_exit_ltp = None
     hedge_qty      = _held(trade.hedge_qty, trade.lots)
+    cover          = None
     if trade.lots > 0:
         try:
             if oc:
@@ -1734,7 +1750,7 @@ def _check_sl_hit(kite, trade: TradeState, spot: float, oc=None) -> bool:
         f"━━━━━━━━━━━━━━━━━━━━",
     ]
     _post("\n".join(lines))
-    _record_trade_exit(trade, exit_ltp, hedge_exit_ltp, main_pnl, hedge_pnl, total_pnl, spot, "SL_HIT",
+    _record_trade_exit(trade, exit_ltp, hedge_exit_ltp, main_pnl, hedge_pnl, total_pnl, spot, "SL_HIT", cover=cover,
                        model_pnl=_model_pnl(main_pnl, trade.hedge_entry_premium, hedge_exit_ltp, trade.lots))
     monitor.clear_trade()
     strangle_legs = None
@@ -2383,6 +2399,7 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
     elif decision.action == EXIT_FULL:
         exit_ltp       = None
         hedge_exit_ltp = None
+        r              = None            # the buy-back, when there is something to buy back
         if qty > 0:
             if trade.action == "STRANGLE" and strangle_legs:
                 if decision.reason.startswith("Target hit"):
@@ -2421,7 +2438,7 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                         hedge_entry_premium=strangle_legs.hedge_ce_entry_premium,
                     )
                     _record_trade_exit(ce_leg_trade, ce_exit_ltp, hedge_ce_exit_ltp, ce_main_pnl, ce_hedge_pnl,
-                                        ce_main_pnl + ce_hedge_pnl, spot, tag,
+                                        ce_main_pnl + ce_hedge_pnl, spot, tag, cover=r,
                                         model_pnl=_model_pnl(ce_main_pnl, strangle_legs.hedge_ce_entry_premium, hedge_ce_exit_ltp, qty))
                 if strangle_legs.pe_active:
                     sd = oc.put_data.get(strangle_legs.pe_strike)
@@ -2449,7 +2466,7 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                         hedge_entry_premium=strangle_legs.hedge_pe_entry_premium,
                     )
                     _record_trade_exit(pe_leg_trade, pe_exit_ltp, hedge_pe_exit_ltp, pe_main_pnl, pe_hedge_pnl,
-                                        pe_main_pnl + pe_hedge_pnl, spot, tag,
+                                        pe_main_pnl + pe_hedge_pnl, spot, tag, cover=r,
                                         model_pnl=_model_pnl(pe_main_pnl, strangle_legs.hedge_pe_entry_premium, hedge_pe_exit_ltp, qty))
             else:
                 sd = (oc.call_data if opt_type == "CE" else oc.put_data).get(trade.strike)
@@ -2477,7 +2494,7 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
             else:
                 directional_tag = "SIGNAL_EXIT"
             _record_trade_exit(trade, exit_ltp, hedge_exit_ltp, main_pnl, hedge_pnl, main_pnl + hedge_pnl, spot,
-                                directional_tag, exit_detail=decision.reason,
+                                directional_tag, exit_detail=decision.reason, cover=r,
                                 model_pnl=_model_pnl(main_pnl, trade.hedge_entry_premium, hedge_exit_ltp, qty))
             # Restrict same-direction re-entry: cool down for a few candles, then
             # allow back only on a fresh STRONG signal (see the entry gate). Not
