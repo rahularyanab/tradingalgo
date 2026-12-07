@@ -35,7 +35,7 @@ from config import (PCR_BULLISH, PCR_BEARISH, MIN_SIGNAL_SCORE,
                     ROLL_THRESHOLD_PTS, MAX_ROLLS_PER_DAY,
                     BREAKOUT_CONFIRM_CANDLES, REVERSAL_CONFIRM_CANDLES, CLEAN_CONFIRM_CANDLES,
                     NIFTY_LOT_SIZE, TARGET_DECAY_PCT,
-                    PROFIT_LOCK_ARM_PNL, PROFIT_LOCK_GIVEBACK_PCT,
+                    PROFIT_LOCK_ARM_PNL, PROFIT_LOCK_GIVEBACK_PCT, STRANGLE_LOCK_ARM_PNL,
                     PROFIT_BOOK_STEP1_PNL, PROFIT_BOOK_STEP2_PNL, PROFIT_BOOK_STEP_LOTS,
                     MAX_LOTS_DIRECTIONAL, MAX_LOTS_STRANGLE_LEG,
                     PYRAMID_CONFIRM_CANDLES, PYRAMID_STEP_LOTS)
@@ -165,29 +165,54 @@ def _book_lots(current_lot_count: int) -> int:
     return min(PROFIT_BOOK_STEP_LOTS, current_lot_count - 1)
 
 
-def trailing_lock(trade: TradeState, current_ltp: Optional[float]) -> Optional[ManagementDecision]:
-    """The trailing profit lock of a directional trade: updates the high-water mark and returns the exit once an armed
-    peak (>= PROFIT_LOCK_ARM_PNL) has given back PROFIT_LOCK_GIVEBACK_PCT. None for a strangle or without a price.
+def strangle_pnl(trade: TradeState, legs: Optional[StrangleLegState],
+                 ce_ltp: Optional[float], pe_ltp: Optional[float]) -> Optional[float]:
+    """A strangle's profit so far at entry size: what a leg already closed on its own booked, plus both open legs
+    marked at the given prices. None if a price is missing."""
+    if legs is None:
+        return None
+    total = trade.closed_leg_pnl
+    for active, entry, ltp in ((legs.ce_active, legs.ce_entry_premium, ce_ltp), (legs.pe_active, legs.pe_entry_premium, pe_ltp)):
+        if active:
+            if ltp is None:
+                return None
+            total += (entry - ltp) * trade.entry_lots
+    return total
+
+
+def trailing_lock(trade: TradeState, current_ltp: Optional[float], legs: Optional[StrangleLegState] = None,
+                  ce_ltp: Optional[float] = None, pe_ltp: Optional[float] = None) -> Optional[ManagementDecision]:
+    """The trailing profit lock: updates the high-water mark and returns the exit once an armed peak has given back
+    PROFIT_LOCK_GIVEBACK_PCT. A directional trade arms at PROFIT_LOCK_ARM_PNL on its sold leg; a strangle arms at
+    STRANGLE_LOCK_ARM_PNL on both legs together (a leg already closed counts what it booked). None without prices.
 
     Both figures are measured at entry_lots, not the live (booked-down / pyramided-up) trade.lots, so a change of size
     does not distort the mark — and whatever lots are LEFT after profit booking are covered by the same lock. It
     catches a trade that was comfortably in profit but never reached the booking ladder, then round-tripped."""
-    if trade.action not in ("CALL_SELL", "PUT_SELL") or current_ltp is None:
+    if trade.action == "STRANGLE":
+        arm, tracked = STRANGLE_LOCK_ARM_PNL, strangle_pnl(trade, legs, ce_ltp, pe_ltp)
+        what = "strangle"
+    elif trade.action in ("CALL_SELL", "PUT_SELL") and current_ltp is not None:
+        arm, tracked = PROFIT_LOCK_ARM_PNL, (trade.entry_premium - current_ltp) * trade.entry_lots
+        what = "unrealised"
+    else:
         return None
-    tracked = (trade.entry_premium - current_ltp) * trade.entry_lots
+    if tracked is None:
+        return None
     if tracked > trade.peak_unrealised:
         trade.peak_unrealised = tracked
-    if trade.peak_unrealised < PROFIT_LOCK_ARM_PNL:
+    if trade.peak_unrealised < arm:
         return None
     giveback_floor = trade.peak_unrealised * (1 - PROFIT_LOCK_GIVEBACK_PCT)
     if tracked > giveback_floor:
         return None
     held = ("" if trade.lots == trade.entry_lots else
             f", measured on the original {trade.entry_lots // NIFTY_LOT_SIZE} lot(s); closing the {trade.lots // NIFTY_LOT_SIZE} held")
+    booked = f" incl. ₹{trade.closed_leg_pnl:,.0f} booked on a closed leg" if trade.action == "STRANGLE" and trade.closed_leg_pnl else ""
     return ManagementDecision(
         action=EXIT_FULL,
         reason=(
-            f"Trailing profit lock: unrealised ₹{tracked:,.0f} retraced from peak "
+            f"Trailing profit lock: {what} ₹{tracked:,.0f}{booked} retraced from peak "
             f"₹{trade.peak_unrealised:,.0f} (floor ₹{giveback_floor:,.0f}, "
             f"{int(PROFIT_LOCK_GIVEBACK_PCT*100)}% giveback{held}) — exiting to protect gains"
         ),
@@ -245,6 +270,10 @@ def evaluate_position(
                         ),
                         score=0,
                     )
+
+        locked = trailing_lock(trade, None, legs, strangle_ce_ltp, strangle_pe_ltp)
+        if locked is not None:
+            return locked
 
         current_lot_count = trade.lots // NIFTY_LOT_SIZE
         unrealised_strangle = (

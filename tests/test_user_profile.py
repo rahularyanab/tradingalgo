@@ -89,7 +89,7 @@ same = {
     **z3.thresholds,
 }
 BASE3 = {"LOTS_STRONG": 3, "LOTS_MODERATE": 2, "LOTS_STRANGLE": 2, "MAX_LOTS_DIRECTIONAL": 6, "MAX_LOTS_STRANGLE_LEG": 4, "PROTECTED_MAX_LOTS": 2,
-         "PYRAMID_STEP_LOTS": 2, "PROFIT_BOOK_STEP_LOTS": 2, "PROFIT_LOCK_ARM_PNL": 1500, "PROFIT_BOOK_STEP1_PNL": 5000, "PROFIT_BOOK_STEP2_PNL": 7500,
+         "PYRAMID_STEP_LOTS": 2, "PROFIT_BOOK_STEP_LOTS": 2, "PROFIT_LOCK_ARM_PNL": 1500, "STRANGLE_LOCK_ARM_PNL": 1000, "PROFIT_BOOK_STEP1_PNL": 5000, "PROFIT_BOOK_STEP2_PNL": 7500,
          "DAY_PROFIT_ARM_PNL": 2500}                     # what the bot used until 2026-11-21 — the size every rupee threshold is tuned at
 diff = {k: (v, BASE3[k]) for k, v in same.items() if BASE3[k] != v}
 check("at 3 lots every derived setting equals the original 3-lot bot (the baseline the thresholds are tuned at)", not diff and set(same) == set(BASE3), str(diff))

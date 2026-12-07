@@ -30,6 +30,7 @@ PROFILES = {                      # experience -> (loss per lot, fraction of the
 BASE_LOTS = 3                     # the size the Rs thresholds below were tuned at
 BASE_THRESHOLDS = {               # name -> Rs value at BASE_LOTS (scaled with lots)
     "PROFIT_LOCK_ARM_PNL": 1500,
+    "STRANGLE_LOCK_ARM_PNL": 1000,
     "PROFIT_BOOK_STEP1_PNL": 5000,
     "PROFIT_BOOK_STEP2_PNL": 7500,
     "DAY_PROFIT_ARM_PNL": 2500,

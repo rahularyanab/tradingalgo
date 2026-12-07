@@ -441,7 +441,8 @@ check("daily loss limit: still the daily-loss breaker", journal()[-1]["exit_reas
 reset(); st = strangle()
 main._leg_ltps = lambda kite, trade: (None, 10.0, 10.0)
 main.guard_check(); main._leg_ltps = lambda kite, trade: (None, 120.0, 120.0); ORDERS.clear(); main.guard_check()
-check("a strangle is left to the scans, as before", main.monitor.trade is st and not ORDERS and st.peak_unrealised == 0, str((ORDERS, st.peak_unrealised)))
+check("a strangle is covered too (section [26] has the details): armed by a big profit, closed once it gives it back", st.peak_unrealised > 20000 and main.monitor.trade is None
+      and {r["exit_reason"] for r in journal()[-2:]} == {"PROFIT_LOCK"}, str((ORDERS, st.peak_unrealised)))
 
 print("\n[24] the 15-minute scan still applies the same lock")
 import signals.position_manager as PM
@@ -453,6 +454,7 @@ check("scan: armed peak, 35% given back -> full exit with the lock's reason", d.
 PM.bullish_score, PM.bearish_score = _bull, _bear
 
 print("\n[25] the trailing-lock exit is checked for a fill, without touching a short of your own")
+main.HEDGE_COVER_WAIT_SEC = 0              # these fakes never show a fill: do not wait 10 s for it at every exit
 CE = "NIFTY26O1922600CE"
 CHASED = []
 main.place_buy_limit_exact = lambda kite, sym, qty, price, product="NRML", exchange=None: (CHASED.append(("NEW", sym, qty)) or NS(success=True, error=None, order_id=f"C{len(CHASED)}"))
@@ -501,6 +503,105 @@ b.short, b.book = 130, [order("B1", "REJECTED", 0), order("C1", "COMPLETE", 195)
 check("...once that fills the check ends, and your own short is left alone", not CHASED and not main._exit_verify, str((CHASED, main._exit_verify)))
 b = locked_exit(accepted=False); b.short = 195; later()
 check("buy-back refused outright: the check places it", CHASED == [("NEW", CE, 195)], str(CHASED))
+
+print("\n[26] strangle profit lock: arms at Rs 2,000 on both legs together, gives back 35%")
+CE_S, PE_S = "NIFTY26O1922600CE", "NIFTY26O1922300PE"
+SP = [100.0, 90.0]
+main._leg_ltps = lambda kite, trade: (None, SP[0], SP[1])
+main._get_kite = lambda: object()
+
+
+def sprices(rs):
+    d = rs / (2 * 130)
+    return 100.0 - d, 90.0 - d
+
+
+def sguard(rs):
+    SP[0], SP[1] = sprices(rs)
+    main.guard_check()
+
+
+def sfresh():
+    st = strangle()
+    main.place_buy_order, main.place_sell_order = REAL_BUY, REAL_SELL
+    main._fetch_oc_for_trade = lambda kite, expiry, oc_nearest=None: oc(call={22600: SP[0], 23200: 4.0}, put={22300: SP[1], 21700: 4.5})
+    main._exit_verify.clear()
+    return st
+
+
+check("owner's arm level is Rs 2,000 (the 3-lot baseline is Rs 1,000)", PM.STRANGLE_LOCK_ARM_PNL == 2000 and __import__("config").STRANGLE_LOCK_ARM_PNL == 2000)
+st = sfresh(); sguard(1900); sguard(200)
+check("below Rs 2,000 the lock is not armed: no exit however much is given back", not ORDERS and main.monitor.trade is st and abs(st.peak_unrealised - 1900) < 1, str((ORDERS, st.peak_unrealised)))
+st = sfresh(); sguard(2400)
+check("armed: the peak is taken between scans and saved", abs(st.peak_unrealised - 2400) < 1 and not ORDERS and abs(__import__("json").loads(main._STATE_FILE.read_text())["trade"]["peak_unrealised"] - 2400) < 1)
+sguard(1700)
+check("a dip smaller than 35% holds (floor Rs 1,560)", not ORDERS and main.monitor.trade is st)
+sguard(1500)
+check("35% given back: both legs and both hedges are closed", sorted(o[1] for o in ORDERS if o[0] == "BUY") == sorted([CE_S, PE_S]) and sells() == both and main.monitor.trade is None, str(ORDERS))
+check("the journal says profit lock, and the fill check is queued for both legs", {r["exit_reason"] for r in journal()[-2:]} == {"PROFIT_LOCK"} and len(main._exit_verify) == 2, str((journal()[-2:], main._exit_verify)))
+
+st = sfresh(); main._day_realised_pnl = -9800.0; sguard(-400)
+check("the daily loss limit still comes first", {r["exit_reason"] for r in journal()[-2:]} == {"DAILY_LOSS_BREAKER"}, str(journal()[-2:]))
+main._day_realised_pnl = 0.0
+
+print("  one leg closes on its own, the other keeps running")
+st = sfresh(); sguard(1200)
+main._handle_management_decision(main.ManagementDecision(action=main.EXIT_CE_LEG, reason="Bullish", reasons=["r"], score=2), st, 22450.0, None, None, None, oc(call={22600: SP[0], 23200: 4.0}, put={22300: SP[1], 21700: 4.5}), None)
+booked = (100.0 - SP[0]) * 130
+check("the closed leg's profit is remembered and saved", abs(st.closed_leg_pnl - booked) < 1 and main.strangle_legs.remaining_leg == "PE"
+      and abs(__import__("json").loads(main._STATE_FILE.read_text())["trade"]["closed_leg_pnl"] - booked) < 1, str((st.closed_leg_pnl, booked)))
+ORDERS.clear(); SP[1] = 90.0 - 1500 / 130                       # PE alone now shows Rs 1,500: strangle total = booked + 1,500
+main.guard_check()
+check("the lock counts it: total %d is above Rs 2,000, so it is armed (peak %d)" % (booked + 1500, st.peak_unrealised), abs(st.peak_unrealised - (booked + 1500)) < 1 and not ORDERS, str((st.peak_unrealised, ORDERS)))
+SP[1] = 90.0 - (0.64 * (booked + 1500) - booked) / 130
+main.guard_check()
+check("it closes the remaining leg when the WHOLE strangle gives back 35%", [o for o in ORDERS if o[0] == "BUY"] == [("BUY", PE_S, 130)] and main.monitor.trade is None, str(ORDERS))
+check("the hedge of the running leg is sold", ("SELL", "NIFTY26O1921700PE", H) in ORDERS, str(ORDERS))
+
+print("  adding lots to a strangle does not trip it, the 15-minute scan applies it too")
+st = sfresh(); st.peak_unrealised = 5200.0
+main._paused_now = lambda: False
+main._handle_management_decision(main.ManagementDecision(action=main.PYRAMID_ADD, lots=2, reason="cushioned", score=3), st, 22450.0, None, None, None, oc(call={22600: 70.0, 23200: 4.0}, put={22300: 60.0, 21700: 4.5}), None)
+check("the peak is re-measured from the blended entries (5,200 - 30 x 130)", abs(main.monitor.trade.peak_unrealised - 1300.0) < 1, str(main.monitor.trade.peak_unrealised))
+st = sfresh(); st.peak_unrealised = 3000.0
+PM.bullish_score = PM.bearish_score = lambda tl, rsi, opt: (0, [])
+d = main.evaluate_position(trade=st, tl=None, rsi=None, opt=None, strangle_legs=main.strangle_legs, strangle_ce_ltp=sprices(1500)[0], strangle_pe_ltp=sprices(1500)[1])
+check("scan: armed peak, 35% given back -> full exit with the lock's reason", d.action == main.EXIT_FULL and d.reason.startswith("Trailing profit lock: strangle"), str((d.action, d.reason)))
+d = main.evaluate_position(trade=st, tl=None, rsi=None, opt=None, strangle_legs=main.strangle_legs, strangle_ce_ltp=None, strangle_pe_ltp=sprices(1500)[1])
+check("a missing price never triggers it", d.action != main.EXIT_FULL, str(d.action))
+PM.bullish_score, PM.bearish_score = _bull, _bear
+
+print("\n[27] the end-of-day check follows the bot's own buy-back, not the account's net position")
+main._leg_ltps = lambda kite, trade: (PRICE[0], None, None)
+main._fetch_oc_for_trade = lambda kite, expiry, oc_nearest=None: oc(call={22600: PRICE[0], 23200: 4.0})
+
+
+def eod(accepted=True, with_id=True, lots=195):
+    t = fresh(lots); main._get_kite = lambda: object(); PRICE[0] = 120.0
+    main.place_buy_order = lambda kite, sym, qty, product="NRML", price=None, exchange=None: (ORDERS.append(("BUY", sym, qty)) or NS(success=accepted, error=None if accepted else "rejected", order_id=("B1" if with_id and accepted else None)))
+    main.place_sell_order = lambda kite, sym, qty, product="NRML", price=None, exchange=None: (ORDERS.append(("SELL", sym, qty)) or NS(success=True, error=None, order_id="S1"))
+    main._eod_verify.clear(); main.eod_flatten()
+    kb = Book(); CHASED.clear(); POSTS.clear(); ERRS.clear(); main._get_kite = lambda: kb
+    return kb
+
+
+b = eod()
+check("the flatten registers a check that follows its own order", len(main._eod_verify) == 1 and main._eod_verify[0]["order_ids"] == ["B1"] and main._eod_verify[0]["qty"] == 195, str(main._eod_verify))
+b.short, b.book = 0, [order("B1", "COMPLETE", 195)]; main.verify_eod_flatten()
+check("filled and flat: verified, nothing placed", not CHASED and not main._eod_verify and any("verified" in p and "left alone" not in p and md_ok(p) for p in POSTS), str((CHASED, POSTS)))
+b = eod(); b.short, b.book = 130, [order("B1", "COMPLETE", 195)]; main.verify_eod_flatten()
+check("7 Dec: filled, but you hold your own short in the same option -> NOT bought back, and you are told", not CHASED and not ERRS and not main._eod_verify
+      and any("left alone" in p and "short 130" in p and md_ok(p) for p in POSTS), str((CHASED, POSTS, ERRS)))
+b = eod(); b.short, b.book = 195, [order("B1", "OPEN", 0, 195)]; main.verify_eod_flatten(final=False)
+check("still resting: the same order is re-priced and the check stays queued", CHASED == [("MODIFY", "B1", 195)] and len(main._eod_verify) == 1 and ERRS, str((CHASED, ERRS)))
+b = eod(); b.short, b.book = 260, [order("B1", "OPEN", 65, 130)]; main.verify_eod_flatten()
+check("part filled plus your own short: only the bot's remaining 2 lots are chased", CHASED == [("MODIFY", "B1", 130)], str(CHASED))
+b = eod(); b.short, b.book = 195, [order("B1", "REJECTED", 0)]; main.verify_eod_flatten()
+check("rejected: a new buy-back for the bot's quantity, remembered", CHASED == [("NEW", CE, 195)] and main._eod_verify[0]["order_ids"] == ["B1", "C1"], str((CHASED, main._eod_verify)))
+b.short, b.book = 130, [order("B1", "REJECTED", 0), order("C1", "COMPLETE", 195)]; CHASED.clear(); POSTS.clear(); main.verify_eod_flatten(final=True)
+check("...once that fills, your own short is left alone", not CHASED and not main._eod_verify, str((CHASED, main._eod_verify)))
+b = eod(with_id=False); b.short, b.book = 195, []; main.verify_eod_flatten()
+check("no order id known (older path): the account's net position decides, as before", CHASED == [("NEW", CE, 195)], str(CHASED))
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

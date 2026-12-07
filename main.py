@@ -140,6 +140,12 @@ def _next_eod_check(now: Optional[datetime] = None) -> str:
     return next((t for t in _eod_verify_times() if t > hm), _eod_verify_times()[-1])
 
 
+def _rebase_lock_peak(trade: TradeState, *blended) -> None:
+    """The profit lock's high-water mark is measured FROM THE ENTRY. When adding lots blends a leg's entry premium
+    ((old, new) pairs), measure the same best prices from the new one — otherwise the blend itself looks like a give-back."""
+    trade.peak_unrealised = max(0.0, trade.peak_unrealised - sum(old - new for old, new in blended) * trade.entry_lots)
+
+
 def _fmt_pnl(p: float) -> str:
     return f"+₹{p:,.0f}" if p >= 0 else f"−₹{abs(p):,.0f}"
 
@@ -351,6 +357,7 @@ _day_profit_locked: bool = False  # True once today's realised P&L has reached D
 _ext_close_strikes: dict = {}    # trade key -> consecutive checks that found it flat at the broker (manual close)
 _guard_alerted: set = set()      # one-shot alert keys for the intra-scan guard (avoids a message per minute)
 _eod_verify: list = []         # legs the EOD flatten just tried to close — checked against the broker by verify_eod_flatten()
+_covers: dict = {}             # symbol -> order ids of the buy-backs the end-of-day flatten has just placed
 _exit_verify: list = []        # stop-type exits (SL / day floor) awaiting a broker fill check — see verify_exit_fills()
 _STOP_EXIT_TAGS = {"SL_HIT", "DAILY_LOSS_BREAKER", "DAY_PROFIT_LOCK", "PROFIT_LOCK"}   # full exits that must be verified as filled
 
@@ -918,6 +925,7 @@ def _save_state():
             "hedge_qty":             trade.hedge_qty,
             "sl_put":                trade.sl_put,
             "peak_unrealised":       trade.peak_unrealised,
+            "closed_leg_pnl":        trade.closed_leg_pnl,
             "entry_lots":            trade.entry_lots,
             "profit_booked_step1":   trade.profit_booked_step1,
             "profit_booked_step2":   trade.profit_booked_step2,
@@ -1044,6 +1052,7 @@ def _restore_positions_from_kite():
         hedge_qty              = t.get("hedge_qty", 0),
         sl_put                 = t.get("sl_put"),
         peak_unrealised        = t.get("peak_unrealised", 0.0),
+        closed_leg_pnl         = t.get("closed_leg_pnl", 0.0),
         entry_lots             = t.get("entry_lots", t.get("lots", 0)),
         profit_booked_step1    = t.get("profit_booked_step1", False),
         profit_booked_step2    = t.get("profit_booked_step2", False),
@@ -1148,7 +1157,7 @@ def _close_directional_slice(trade, kite, spot, oc_exit, exit_qty, tag, time_lab
             sd = (oc_exit.call_data if opt_type == "CE" else oc_exit.put_data).get(trade.strike) if oc_exit else None
             exit_ltp = sd.ltp if sd and sd.ltp > 0 else None
             ep = _buy_price(oc_exit, opt_type, trade.strike) if oc_exit else None
-            r  = place_buy_order(kite, trade.symbol, exit_qty, price=ep)
+            r  = _note_cover(trade.symbol, place_buy_order(kite, trade.symbol, exit_qty, price=ep))
             if not r.success:
                 send_error_alert(f"Force exit order failed: {r.error}")
             if trade.hedge_symbol and trade.hedge_strike and oc_exit:
@@ -1263,8 +1272,16 @@ def eod_flatten():
     _eod_register_verify(attempted)
 
 
+def _note_cover(symbol: str, result):
+    """Remember the id of a buy-back the bot has just placed (for the end-of-day fill check); returns the result unchanged."""
+    if result is not None and getattr(result, "success", False) and getattr(result, "order_id", None):
+        _covers.setdefault(symbol, []).append(str(result.order_id))
+    return result
+
+
 def _eod_attempt_snapshot(trade: TradeState) -> list:
     """The sold legs (and hedges) an EOD flatten is about to try to close."""
+    _covers.clear()
     return [dict(label=f"{l['kind']} {l['strike']}", symbol=l["symbol"], hedge=l.get("hedge_symbol"), qty=trade.lots)
             for l in _trade_leg_specs(trade)]
 
@@ -1273,6 +1290,8 @@ def _eod_register_verify(attempted: list):
     """Remember what the flatten sent orders for — but only if the bot now
     considers the trade closed (otherwise the retry is still handling it)."""
     if monitor.trade is None and attempted:
+        for leg in attempted:
+            leg["order_ids"] = list(_covers.get(leg["symbol"], []))      # the bot's own buy-backs of this leg
         _eod_verify.extend(attempted)
 
 
@@ -1444,7 +1463,9 @@ def verify_eod_flatten(final: bool = False):
     done never filled). After the flatten has sent its orders, ask the broker
     whether the sold legs are really gone. Scheduled at each _eod_verify_times():
     shortly after the flatten and, last with final=True, a minute before the
-    close. Silent when nothing was flattened.
+    close. Silent when nothing was flattened. Like verify_exit_fills it follows
+    the bot's own buy-back orders (7 Dec 2026: it bought back 130 lots the user
+    had sold by hand in the same option, believing they were the bot's).
     """
     global _eod_verify
     if not _eod_verify:
@@ -1463,12 +1484,17 @@ def verify_eod_flatten(final: bool = False):
             _eod_verify = []
         return
 
-    still = []
+    still, others = [], []
     for leg in _eod_verify:
         q = live.get(leg["symbol"], 0)
-        if q < 0:
+        own = leg.setdefault("order_ids", [])
+        filled = sum(int(o.get("filled_quantity", 0) or 0) for o in orders if str(o.get("order_id")) in own)
+        if q < 0 and filled >= leg["qty"]:
+            # the bot's own buy-backs have filled its quantity: what is still short here is the user's own, not the bot's
+            others.append(f"{leg['symbol']} (short {abs(q)})")
+        elif q < 0:
             why = _why_still_short(orders, leg["symbol"])
-            acted, chase_text = _chase_exit(kite, leg["symbol"], leg["qty"], leg.get("chases", 0), orders, q)
+            acted, chase_text = _chase_exit(kite, leg["symbol"], leg["qty"] - filled, leg.get("chases", 0), orders, q, placed=own)
             if acted:
                 leg["chases"] = leg.get("chases", 0) + 1
             still.append(
@@ -1489,7 +1515,8 @@ def verify_eod_flatten(final: bool = False):
 
     stray = [leg for leg in _eod_verify if leg.get("hedge") and live.get(leg["hedge"], 0) > 0]
     _post(
-        "✅ *EOD flatten verified* — all sold legs are flat at the broker."
+        "✅ *EOD flatten verified* — all the bot's sold legs are flat at the broker."
+        + (f"\nStill short in your own account, not the bot's, so left alone: {', '.join(others)}." if others else "")
         + (f"\nNote: a long hedge is still open ({', '.join(l['hedge'] for l in stray)}) — harmless, but square it off if you like."
            if stray else "")
     )
@@ -2048,7 +2075,7 @@ def guard_check():
             else:
                 # Every minute, not only at scans (3 Dec: profit peaked between two scans and the lock never saw it).
                 peak = trade.peak_unrealised
-                decision = trailing_lock(trade, cur)
+                decision = trailing_lock(trade, cur, strangle_legs, ce, pe)
                 if trade.peak_unrealised != peak:
                     _save_state()
                 if decision is None:
@@ -2138,11 +2165,13 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                 lots=qty, hedge_symbol=strangle_legs.hedge_ce_symbol, hedge_strike=strangle_legs.hedge_ce_strike,
                 hedge_entry_premium=strangle_legs.hedge_ce_entry_premium,
             )
+            monitor.trade.closed_leg_pnl += main_pnl                   # the strangle lock counts what this leg booked
             _record_trade_exit(ce_leg_trade, exit_ltp, hedge_exit_ltp, main_pnl, hedge_pnl, main_pnl + hedge_pnl,
                                 spot, "STRANGLE_LEG_EXIT", exit_detail=decision.reason,
                                 model_pnl=_model_pnl(main_pnl, strangle_legs.hedge_ce_entry_premium, hedge_exit_ltp, qty))
         strangle_legs.ce_active = False
         logger.info(f"CE leg {strangle_legs.ce_strike} closed. PE {strangle_legs.pe_strike} running.")
+        _save_state()                                  # the closed leg and what it booked survive a restart
 
     elif decision.action == EXIT_PE_LEG and strangle_legs:
         exit_ltp = hedge_exit_ltp = None
@@ -2174,11 +2203,13 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                 lots=qty, hedge_symbol=strangle_legs.hedge_pe_symbol, hedge_strike=strangle_legs.hedge_pe_strike,
                 hedge_entry_premium=strangle_legs.hedge_pe_entry_premium,
             )
+            monitor.trade.closed_leg_pnl += main_pnl
             _record_trade_exit(pe_leg_trade, exit_ltp, hedge_exit_ltp, main_pnl, hedge_pnl, main_pnl + hedge_pnl,
                                 spot, "STRANGLE_LEG_EXIT", exit_detail=decision.reason,
                                 model_pnl=_model_pnl(main_pnl, strangle_legs.hedge_pe_entry_premium, hedge_exit_ltp, qty))
         strangle_legs.pe_active = False
         logger.info(f"PE leg {strangle_legs.pe_strike} closed. CE {strangle_legs.ce_strike} running.")
+        _save_state()                                  # the closed leg and what it booked survive a restart
 
     elif decision.action == PROFIT_BOOK:
         book_lots = decision.lots or 0
@@ -2333,15 +2364,19 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                     f"CE={'OK' if ce_add_prem is not None else 'FAILED'}  PE={'OK' if pe_add_prem is not None else 'FAILED'}"
                     f" — trade.lots NOT updated, please reconcile manually against broker positions."
                 )
+                old_ce, old_pe = legs.ce_entry_premium, legs.pe_entry_premium
                 if ce_add_prem is not None:
                     legs.ce_entry_premium = (legs.ce_entry_premium * old_qty + ce_add_prem * add_qty) / (old_qty + add_qty)
                 if pe_add_prem is not None:
                     legs.pe_entry_premium = (legs.pe_entry_premium * old_qty + pe_add_prem * add_qty) / (old_qty + add_qty)
+                _rebase_lock_peak(monitor.trade, (old_ce, legs.ce_entry_premium), (old_pe, legs.pe_entry_premium))
                 monitor.trade.pyramid_confirm_count = 0
                 _save_state()
                 return
+            old_ce, old_pe = legs.ce_entry_premium, legs.pe_entry_premium
             legs.ce_entry_premium = (legs.ce_entry_premium * old_qty + ce_add_prem * add_qty) / (old_qty + add_qty)
             legs.pe_entry_premium = (legs.pe_entry_premium * old_qty + pe_add_prem * add_qty) / (old_qty + add_qty)
+            _rebase_lock_peak(monitor.trade, (old_ce, legs.ce_entry_premium), (old_pe, legs.pe_entry_premium))
             monitor.trade.lots = old_qty + add_qty
             monitor.trade.entry_premium = legs.ce_entry_premium + legs.pe_entry_premium
             monitor.trade.pyramid_confirm_count = 0
@@ -2410,12 +2445,14 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                     tag = "DAY_PROFIT_LOCK"
                 elif decision.reason.startswith("EOD flatten"):
                     tag = "EOD_FLATTEN"
+                elif decision.reason.startswith("Trailing profit lock"):
+                    tag = "PROFIT_LOCK"
                 else:
                     tag = "STRANGLE_SIGNAL_EXIT"
                 if strangle_legs.ce_active:
                     sd = oc.call_data.get(strangle_legs.ce_strike)
                     ce_exit_ltp = sd.ltp if sd and sd.ltp > 0 else None
-                    r = place_buy_order(kite, strangle_legs.ce_symbol, qty, price=_buy_price(oc, "CE", strangle_legs.ce_strike))
+                    r = _note_cover(strangle_legs.ce_symbol, place_buy_order(kite, strangle_legs.ce_symbol, qty, price=_buy_price(oc, "CE", strangle_legs.ce_strike)))
                     if not r.success: send_error_alert(f"CE exit failed: {r.error}")
                     hedge_ce_exit_ltp = None
                     if strangle_legs.hedge_ce_symbol:
@@ -2443,7 +2480,7 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                 if strangle_legs.pe_active:
                     sd = oc.put_data.get(strangle_legs.pe_strike)
                     pe_exit_ltp = sd.ltp if sd and sd.ltp > 0 else None
-                    r = place_buy_order(kite, strangle_legs.pe_symbol, qty, price=_buy_price(oc, "PE", strangle_legs.pe_strike))
+                    r = _note_cover(strangle_legs.pe_symbol, place_buy_order(kite, strangle_legs.pe_symbol, qty, price=_buy_price(oc, "PE", strangle_legs.pe_strike)))
                     if not r.success: send_error_alert(f"PE exit failed: {r.error}")
                     hedge_pe_exit_ltp = None
                     if strangle_legs.hedge_pe_symbol:
@@ -2471,7 +2508,7 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
             else:
                 sd = (oc.call_data if opt_type == "CE" else oc.put_data).get(trade.strike)
                 exit_ltp = sd.ltp if sd and sd.ltp > 0 else None
-                r = place_buy_order(kite, trade.symbol, qty, price=_buy_price(oc, opt_type, trade.strike))
+                r = _note_cover(trade.symbol, place_buy_order(kite, trade.symbol, qty, price=_buy_price(oc, opt_type, trade.strike)))
                 if not r.success: send_error_alert(f"Exit order failed: {r.error}")
                 if trade.hedge_symbol and trade.hedge_strike:
                     hedge_exit_ltp, _, _, _ = _unwind_hedge_slice(
@@ -2515,7 +2552,7 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
         if qty > 0:
             if trade.action == "STRANGLE" and strangle_legs:
                 if strangle_legs.ce_active:
-                    r = place_buy_order(kite, strangle_legs.ce_symbol, qty, price=_buy_price(oc, "CE", strangle_legs.ce_strike))
+                    r = _note_cover(strangle_legs.ce_symbol, place_buy_order(kite, strangle_legs.ce_symbol, qty, price=_buy_price(oc, "CE", strangle_legs.ce_strike)))
                     if not r.success: send_error_alert(f"CE exit failed: {r.error}")
                     if strangle_legs.hedge_ce_symbol:
                         hr = _sell_hedge(kite, strangle_legs.hedge_ce_symbol, _held(strangle_legs.hedge_ce_qty, qty), _sell_price(oc, "CE", strangle_legs.hedge_ce_strike), cover=r)

@@ -160,6 +160,7 @@ DAILY_MAX_LOSS           = 10000 # ₹ daily hard stop (realised + unrealised) �
                                   # position the instant it's breached, in addition to blocking new entries
 PROFIT_LOCK_ARM_PNL      = 3000  # ₹ unrealised (at entry lot size) to arm the trailing lock
 PROFIT_LOCK_GIVEBACK_PCT = 0.35  # exit if unrealised retraces this fraction from its peak once armed
+STRANGLE_LOCK_ARM_PNL    = 2000  # ₹ strangle profit (both legs, incl. a leg already closed, at entry size) that arms the same lock — 7 Dec 2026
 
 # ── Day-profit protection ──────────────────────────────────────────
 # Once the algo has BANKED this much realised profit today, the rest of the
