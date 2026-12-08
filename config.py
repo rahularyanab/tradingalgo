@@ -123,6 +123,12 @@ LOTS_STRANGLE      = 4            # each leg of a strangle (non-directional) —
 # Per-user profile instances override both to 1 (userprofile.py), i.e. one lot at a time down to 1, as before.
 MARGIN_STEP_LOTS   = 2            # lots removed per retry
 MARGIN_FLOOR_LOTS  = 2            # the smallest size it will still try; refused at this size = no trade
+# More hedge before less size (Rahul 2026-12-08): a hedged SELL refused for margin first buys HEDGE_ADD_STEP_LOTS more hedge
+# lots and tries the SAME size again, up to HEDGE_MAX_MULTIPLE x the lots being sold (6 sold: hedge 6 -> 8 -> 10 -> 12).
+# Only then is the size stepped down (6 -> 4 -> 2), and once something sells, hedge above HEDGE_MAX_MULTIPLE x the sold
+# lots is sold back (4 sold: keep 8). 0 = the old rule (hedge bought once, only the sell steps down).
+HEDGE_ADD_STEP_LOTS = 2
+HEDGE_MAX_MULTIPLE  = 2
 
 # ── A hedge that registers late (1 and 3 Dec 2026) ─────────────────
 # The SELL went ~0.1 s after the hedge BUY, Zerodha still asked the unhedged margin, and the bot stepped down for nothing.

@@ -67,6 +67,7 @@ from config import (
     MAX_LOTS_DIRECTIONAL, MAX_LOTS_STRANGLE_LEG, LOW_PREMIUM_THRESHOLD, MARGIN_STEP_LOTS, MARGIN_FLOOR_LOTS,
     DAY_PROFIT_ARM_PNL, DAY_PROFIT_FLOOR, PROTECTED_MAX_LOTS, PROTECTED_DELTA_EST,
     ENTRY_MARGIN_RETRIES, ENTRY_MARGIN_RETRY_SEC, LOSS_ROOM_SIZING,
+    HEDGE_ADD_STEP_LOTS, HEDGE_MAX_MULTIPLE,
     GUARD_INTERVAL_SECONDS, SETTINGS,
     LATE_ENTRY_HOUR, LATE_ENTRY_MIN, LATE_ENTRY_SIZE_FACTOR, LATE_ENTRY_LOTS,
     LATE_RED_DAY_LOTS,
@@ -589,22 +590,67 @@ def _await_hedge_fill(kite, symbol, order_id) -> None:
 
 def _enter_hedged(kite, symbol, premium, hedge_sym, hedge_ltp, want: int, what: str):
     """
-    A directional entry: buy the hedge ONCE for the size wanted, then sell the main strike, stepping only the SELL down on
-    margin refusals (6 -> 4 -> 2) while the whole hedge stays — fewer hedge orders, and the surplus lowers the margin asked
-    for. If nothing can be sold the hedge is sold back. Without a hedge it is a plain (naked) sell with the same step-down.
+    A directional entry. Buy the hedge for the size wanted, then sell the main strike. When the sell is refused for
+    margin, first buy HEDGE_ADD_STEP_LOTS more hedge and try the SAME size again, up to HEDGE_MAX_MULTIPLE x the lots
+    being sold (6 sold: hedge 6 -> 8 -> 10 -> 12); only then step the sell down (6 -> 4 -> 2, keeping the hedge). Once
+    something sells, hedge above HEDGE_MAX_MULTIPLE x the sold lots is sold back (4 sold: keep 8). If nothing can be sold
+    all the hedge is sold back. Without a hedge it is a plain (naked) sell with the step-down.
     Returns (ok, sold_shares, hedge_shares, error).
     """
     if not hedge_sym:
         ok, qty, err = _enter_with_stepdown(want, _sell_attempt(kite, symbol, premium), what)
         return ok, qty, 0, err
-    logger.info(f"Hedged entry: BUY {hedge_sym}@{hedge_ltp} qty={want} once, then SELL {symbol}@{premium}")
-    ok, hedge_qty, err = _enter_with_stepdown(want, _buy_hedges(kite, [(hedge_sym, hedge_ltp)]), f"{what} hedge")
+    logger.info(f"Hedged entry: BUY {hedge_sym}@{hedge_ltp} qty={want}, then SELL {symbol}@{premium}")
+    ok, held, err = _enter_with_stepdown(want, _buy_hedges(kite, [(hedge_sym, hedge_ltp)]), f"{what} hedge")
     if not ok:
         return False, 0, 0, err
-    ok, qty, err = _enter_with_stepdown(hedge_qty, _sell_attempt(kite, symbol, premium, hedged=True), what, kept=hedge_qty)
-    if ok:
-        return True, qty, hedge_qty, None
-    return False, 0, 0, f"{err} | {_release_hedge(kite, hedge_sym, hedge_qty, hedge_ltp)[1]}"
+    first_held = held
+    buy_more = _buy_hedges(kite, [(hedge_sym, hedge_ltp)])
+    sell = _sell_attempt(kite, symbol, premium, hedged=True)
+    lot = NIFTY_LOT_SIZE
+    step, floor, add = MARGIN_STEP_LOTS * lot, MARGIN_FLOOR_LOTS * lot, HEDGE_ADD_STEP_LOTS * lot
+    q = held
+    while True:
+        ok, err, clean = sell(q)
+        if ok:
+            break
+        if not clean or not _is_margin_error(err):
+            return False, 0, 0, f"{err} | {_release_hedge(kite, hedge_sym, held, hedge_ltp)[1]}"
+        cap = HEDGE_MAX_MULTIPLE * q
+        if add > 0 and held < cap:
+            n = min(add, cap - held)
+            bought, buy_err, _ = buy_more(n)
+            if bought:
+                held += n
+                logger.warning(f"{what}: margin refused {q // lot} lot(s) — bought {n // lot} more hedge lot(s), "
+                               f"now {held // lot}; trying {q // lot} again")
+                continue
+            logger.warning(f"{what}: could not buy more hedge ({buy_err}) — stepping the size down instead")
+            add = 0
+        if q <= floor:
+            logger.error(f"{what}: still refused at {q // lot} lot(s) with {held // lot} hedge lot(s): {err}")
+            return False, 0, 0, f"{err} | {_release_hedge(kite, hedge_sym, held, hedge_ltp)[1]}"
+        q = max(q - step, floor)
+        logger.warning(f"{what}: margin refused even with {held // lot} hedge lot(s) — trying {q // lot} lot(s): {err}")
+
+    note = ""
+    surplus = held - HEDGE_MAX_MULTIPLE * q if HEDGE_ADD_STEP_LOTS > 0 else 0     # 0 = the old rule: keep it all
+    if surplus > 0:
+        r = _sell_with_margin_retry(kite, hedge_sym, surplus, _fresh_ltp(kite, hedge_sym) or hedge_ltp)
+        if r.success:
+            held -= surplus
+            note = f"\nSold back {surplus // lot} surplus hedge lot(s)."
+        else:
+            note = f"\n{surplus // lot} surplus hedge lot(s) could not be sold back, so they stay until the trade closes."
+            logger.warning(f"{what}: surplus hedge {hedge_sym} x{surplus} not sold back: {r.error}")
+    if q != want:
+        logger.warning(f"{what}: entered {q // lot} of {want // lot} lot(s) with {held // lot} hedge lot(s)")
+        _post(f"⚠️ *Margin short* — {what}: entered *{q // lot} of {want // lot} lot(s)* even with more hedge.\n"
+              f"Hedge held: *{held // lot} lot(s)*, sold when the trade closes. No added size on this trade.{note}")
+    elif held != first_held:
+        _post(f"🛡 *More hedge* — {what}: Zerodha wanted more margin, so the hedge went from {first_held // lot} to "
+              f"*{held // lot} lot(s)* and all *{q // lot} lot(s)* were sold.{note}")
+    return True, q, held, None
 
 
 def _top_up_hedge(kite, oc, opt_type: str, symbol, strike, entry, held: int, need: int, what: str):

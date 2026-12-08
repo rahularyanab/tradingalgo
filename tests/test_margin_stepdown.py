@@ -24,6 +24,7 @@ paths.PAUSE_FILE = TMP / ".paused"; paths.GLOBAL_PAUSE_FILE = TMP / "pause_all.f
 paths.STATE_FILE = TMP / "state.json"; paths.ENTRY_FAILS_FILE = TMP / ".entry_fails"
 
 import config                                                     # noqa: E402
+import userprofile                                                # noqa: E402
 import entry_guard                                                # noqa: E402
 import data.sr_database as _srdb                                  # noqa: E402
 _srdb._DB_FILE = TMP / "sr.json"
@@ -86,6 +87,7 @@ att, tried = stepper(0)
 check("1 lot refused: one attempt, as before (nothing to reduce)", main._enter_with_stepdown(LOT, att, "X")[0] is False and tried == [1])
 
 main.ENTRY_MARGIN_RETRIES = 0           # sections [3]-[6] test the step-down on its own; [7] tests the same-size retry
+main.HEDGE_ADD_STEP_LOTS = 0            # ...and with the old hedge rule (bought once); [9] tests adding hedge before stepping down
 main.ENTRY_MARGIN_RETRY_SEC = 0
 print("\n[3] real scans against a fake broker that caps lots")
 random.seed(4)
@@ -369,6 +371,66 @@ out, pyr = sized(directional(6, True), -9614.0)
 check("switched off: untouched", out.lots == 6 and out.action == "CALL_SELL" and not pyr)
 main.LOSS_ROOM_SIZING = True
 day(0.0)
+
+print("\n[9] more hedge before less size: hedge 6 -> 8 -> 10 -> 12, then 4 sold with 8 kept")
+main.HEDGE_ADD_STEP_LOTS = config.HEDGE_ADD_STEP_LOTS
+main.MARGIN_STEP_LOTS, main.MARGIN_FLOOR_LOTS = OWNER_STEP
+check("owner settings: add 2 hedge lots at a time, up to 2x the sold lots; profiles add 1", (config.HEDGE_ADD_STEP_LOTS, config.HEDGE_MAX_MULTIPLE) == (2, 2)
+      and userprofile.build(userprofile.parse('[broker]\nname = "zerodha"\n[capital]\ntotal = 1300000\n'), {"MAX_START_LOTS": 3}).config_values["HEDGE_ADD_STEP_LOTS"] == 1)
+
+
+class MarginBroker(Broker):
+    """Refuses a SELL of the main strike unless fits(sold_lots_after, hedge_lots_held) — more hedge lowers the margin."""
+    def __init__(self, fits, refuse_hedge_buys_after=None, fail_sells=()):
+        super().__init__({}, fail_sells=fail_sells)
+        inner, buys = self.f.request, [0]
+
+        def req(method, url, headers=None, timeout=None, data=None):
+            if url.endswith("placeOrder"):
+                p_ = json.loads(data); s_, side, n = p_["tradingsymbol"], p_["transactiontype"], int(p_["quantity"]) // LOT
+                if side == "BUY" and s_ == HCE:
+                    buys[0] += 1
+                    if refuse_hedge_buys_after is not None and buys[0] > refuse_hedge_buys_after:
+                        self.log.append((s_, side, n))
+                        return Resp({"status": False, "message": MARGIN_MSG, "errorcode": "AB4036", "data": None})
+                if side == "SELL" and s_ == CE and not fits(self.net(CE) + n, -self.net(HCE)):
+                    self.log.append((s_, side, n))
+                    return Resp({"status": False, "message": MARGIN_MSG, "errorcode": "AB4036", "data": None})
+            return inner(method, url, headers=headers, timeout=timeout, data=data)
+        self.f.request = req
+        self.client = make_client(self.f, paper=False)[0]
+
+
+flow = lambda b: [(("H" if x[0] == HCE else "S"), x[1], x[2]) for x in b.log if x[0] in (CE, HCE)]
+b = MarginBroker(lambda sold, hedge: hedge >= 10); run(directional(6, True), b)
+check("6 fit once the hedge is 10: BUY 6, SELL 6 x, +2, SELL 6 x, +2, SELL 6 ok", flow(b) == [("H", "BUY", 6), ("S", "SELL", 6), ("H", "BUY", 2), ("S", "SELL", 6), ("H", "BUY", 2), ("S", "SELL", 6)], str(flow(b)))
+check("...a 6-lot trade holding 10 hedge lots, pyramiding still allowed, one message", main.monitor.trade.lots == 6 * LOT and main.monitor.trade.hedge_qty == 10 * LOT
+      and not main.monitor.trade.pyramid_disabled and sum("More hedge" in m for m in posts) == 1 and all(m.count("*") % 2 == 0 for m in posts), str((posts, main.monitor.trade)))
+b = MarginBroker(lambda sold, hedge: sold <= 4 and hedge >= 8); run(directional(6, True), b)
+check("6 never fits: hedge up to 12, then 4 sold and 4 hedge lots sold back (keep 8)",
+      flow(b) == [("H", "BUY", 6), ("S", "SELL", 6), ("H", "BUY", 2), ("S", "SELL", 6), ("H", "BUY", 2), ("S", "SELL", 6), ("H", "BUY", 2), ("S", "SELL", 6), ("S", "SELL", 4), ("H", "SELL", 4)], str(flow(b)))
+check("...trade 4 lots, hedge 8, no pyramiding, 'margin short' note says 8", main.monitor.trade.lots == 4 * LOT and main.monitor.trade.hedge_qty == 8 * LOT and main.monitor.trade.pyramid_disabled
+      and b.net(HCE) == -8 and any("4 of 6" in m and "8 lot" in m and "Sold back 4" in m for m in posts), str((posts, b.log)))
+b = MarginBroker(lambda sold, hedge: True); run(directional(4, True), b)
+check("moderate 4 that fits with 4 hedge: just BUY 4, SELL 4, nothing else", flow(b) == [("H", "BUY", 4), ("S", "SELL", 4)] and main.monitor.trade.hedge_qty == 4 * LOT and not posts, str(flow(b)))
+b = MarginBroker(lambda sold, hedge: hedge >= 8); run(directional(4, True), b)
+check("moderate 4 that needs 8 hedge: 4 -> 6 -> 8, then 4 sold", flow(b) == [("H", "BUY", 4), ("S", "SELL", 4), ("H", "BUY", 2), ("S", "SELL", 4), ("H", "BUY", 2), ("S", "SELL", 4)]
+      and main.monitor.trade.lots == 4 * LOT and main.monitor.trade.hedge_qty == 8 * LOT, str(flow(b)))
+b = MarginBroker(lambda sold, hedge: False); run(directional(6, True), b)
+check("nothing fits: hedge to 12, sells tried 6, 4, 2, then ALL 12 hedge lots sold back, no trade, one failed entry",
+      [x for x in flow(b) if x[0] == "S"] == [("S", "SELL", 6)] * 4 + [("S", "SELL", 4), ("S", "SELL", 2)] and b.net(HCE) == 0 and flow(b)[-1] == ("H", "SELL", 12)
+      and main.monitor.trade is None and entry_guard.count() == 1, str(flow(b)))
+b = MarginBroker(lambda sold, hedge: sold <= 4, refuse_hedge_buys_after=1); run(directional(6, True), b)
+check("more hedge refused: steps the size down at once, nothing extra to sell back", flow(b) == [("H", "BUY", 6), ("S", "SELL", 6), ("H", "BUY", 2), ("S", "SELL", 4)]
+      and main.monitor.trade.lots == 4 * LOT and main.monitor.trade.hedge_qty == 6 * LOT, str(flow(b)))
+b = MarginBroker(lambda sold, hedge: sold <= 2, refuse_hedge_buys_after=1); run(directional(6, True), b)
+check("...and does not ask for more hedge again at the smaller sizes; 2 sold, hedge trimmed 6 -> 4",
+      flow(b) == [("H", "BUY", 6), ("S", "SELL", 6), ("H", "BUY", 2), ("S", "SELL", 4), ("S", "SELL", 2), ("H", "SELL", 2)] and main.monitor.trade.hedge_qty == 4 * LOT, str(flow(b)))
+b = MarginBroker(lambda sold, hedge: sold <= 4 and hedge >= 8, fail_sells=[HCE]); run(directional(6, True), b)
+check("surplus hedge cannot be sold back: kept (sold at the close) and you are told", main.monitor.trade.lots == 4 * LOT and main.monitor.trade.hedge_qty == 12 * LOT
+      and any("could not be sold back" in m for m in posts), str((posts, flow(b))))
+b = MarginBroker(lambda sold, hedge: False); run(directional(6, False), b)
+check("no hedge found (naked): plain step-down as before, nothing bought", [x for x in flow(b)] == [("S", "SELL", 6), ("S", "SELL", 4), ("S", "SELL", 2)], str(flow(b)))
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)
