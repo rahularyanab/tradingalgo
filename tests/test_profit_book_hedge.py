@@ -253,7 +253,7 @@ check("public feed: hedge matched to the 2 sold lots, not 6", abs(FEED[-1][2] - 
 t = surplus(); main._check_sl_hit(object(), t, 22650.0, oc=OC())
 check("stop-loss", ORDERS == want and abs(float(journal()[-1]["hedge_pnl"]) - (4.0 - 6.15) * H) < 2, str(ORDERS))
 t = surplus(); main._close_directional_slice(t, object(), 22560.0, OC(), t.lots, "EOD_FLATTEN", "x")
-check("3:15 flatten", ORDERS == want, str(ORDERS))
+check("3:25 flatten", ORDERS == want, str(ORDERS))
 t = surplus(); main._handle_management_decision(main.ManagementDecision(action=main.REVERSE_PUT_SELL, reason="r", reasons=["r"], score=0), t, 22580.0, None, None, None, OC(), None)
 check("reversal exit", ORDERS == want and main.monitor.trade is None, str(ORDERS))
 t = surplus(); main._handle_management_decision(decision(1), t, 22580.0, None, None, None, OC(), None)
@@ -375,11 +375,12 @@ main._handle_management_decision(decision(2), st, 22450.0, None, None, None, OCS
 main._handle_management_decision(exit_decision("Target hit"), st, 22450.0, None, None, None, OCS(), None)
 check("strangle saved by the OLD code: after a booking, the close still sells all 3 lots of each hedge", sells() == sorted([("NIFTY26O1923200CE", 195), ("NIFTY26O1921700PE", 195)]), str(ORDERS))
 
-print("\n[19] end of day: exit at 3:15, retry at 3:17, fill checks at 3:16, 3:19 and 3:29")
-check("flatten and retry times", main._eod_flatten_times() == ["15:15", "15:17"] and main._EOD_LABEL == "3:15 PM", str(main._eod_flatten_times()))
-check("fill checks leave no long gap before the close", main._eod_verify_times() == ["15:16", "15:19", "15:29"], str(main._eod_verify_times()))
-nxt = [main._next_eod_check(datetime(2026, 12, 2, 15, m)) for m in (16, 19, 29)]
-check("the alert names the next check, not always the last", nxt == ["15:19", "15:29", "15:29"], str(nxt))
+print("\n[19] end of day: exit at 3:25, retry at 3:27, fill checks at 3:26 and 3:29")
+check("flatten and retry times", main._eod_flatten_times() == ["15:25", "15:27"] and main._EOD_LABEL == "3:25 PM", str(main._eod_flatten_times()))
+check("fill checks: one right after, one a minute before the close", main._eod_verify_times() == ["15:26", "15:29"], str(main._eod_verify_times()))
+nxt = [main._next_eod_check(datetime(2026, 12, 8, 15, m)) for m in (26, 29)]
+check("the alert names the next check", nxt == ["15:29", "15:29"], str(nxt))
+check("no entry can follow the flatten", main.FORCE_EXIT_HOUR * 60 + main.FORCE_EXIT_MIN < 15 * 60 + 25)
 check("no entry can follow the flatten", main.FORCE_EXIT_HOUR * 60 + main.FORCE_EXIT_MIN < 15 * 60 + 15
       and main.STRANGLE_CUTOFF_HOUR * 60 + main.STRANGLE_CUTOFF_MIN < 15 * 60 + 15)
 
@@ -602,6 +603,18 @@ b.short, b.book = 130, [order("B1", "REJECTED", 0), order("C1", "COMPLETE", 195)
 check("...once that fills, your own short is left alone", not CHASED and not main._eod_verify, str((CHASED, main._eod_verify)))
 b = eod(with_id=False); b.short, b.book = 195, []; main.verify_eod_flatten()
 check("no order id known (older path): the account's net position decides, as before", CHASED == [("NEW", CE, 195)], str(CHASED))
+
+print("\n[28] the owner's bot sells premiums of at most Rs 125")
+import strategy.option_signal as OS
+check("owner setting: Rs 125, Bank Nifty / Sensex profiles keep their own band", OS.SELL_PREMIUM_MAX == 125.0 and __import__("config").SELL_PREMIUM_MAX == 125.0)
+mk = lambda prices: {k: NS(strike=k, ltp=v) for k, v in prices.items()}
+chain = NS(spot_price=26000.0, call_data=mk({26100: 210.0, 26150: 200.5, 26200: 170.0, 26250: 145.0, 26300: 126.0, 26350: 111.65, 26400: 95.0, 26700: 25.0}),
+           put_data=mk({25900: 190.0, 25800: 140.0, 25700: 124.0, 25650: 101.0, 25400: 28.0}))
+check("8 Dec 10:45: resistance at 26150 (Rs 200.50) -> sells 26350 CE at Rs 111.65", OS._select_call_strike(chain, 26150.0) == (26350, 111.65), str(OS._select_call_strike(chain, 26150.0)))
+check("puts too: support 25900 -> 25700 PE at Rs 124", OS._select_put_strike(chain, 25900.0) == (25700, 124.0), str(OS._select_put_strike(chain, 25900.0)))
+check("never closer to spot than the level, even if the level is already cheap", OS._select_call_strike(chain, 26400.0) == (26400, 95.0) and OS._select_put_strike(chain, 25650.0) == (25650, 101.0))
+thin = NS(spot_price=26000.0, call_data=mk({26100: 200.0, 26150: 150.0, 26200: 25.0}), put_data={})
+check("if the first strike under Rs 125 is below Rs 30, no trade on that side", OS._select_call_strike(thin, 26100.0) == (None, None), str(OS._select_call_strike(thin, 26100.0)))
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

@@ -104,7 +104,7 @@ def say(cmd, settings):
 
 clear()
 r = say("/pause", member)
-check("/pause pauses and explains what keeps running", control.is_paused()[0] and "Paused" in r and "stop-loss" in r and "3:15" in r, r)
+check("/pause pauses and explains what keeps running", control.is_paused()[0] and "Paused" in r and "stop-loss" in r and "3:25" in r, r)
 check("/pause twice says already paused", "Already paused" in say("/pause", member))
 check("/status shows PAUSED", "PAUSED" in say("/status", member))
 check("/resume resumes", "Resumed" in say("/resume", member) and not control.is_paused()[0])

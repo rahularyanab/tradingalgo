@@ -60,12 +60,14 @@ HEDGE_PRICE_MAX    = 8.0          # maximum LTP for hedge option
 HEDGE_PRICE_TARGET = 5.5          # ideal LTP ~₹5-6
 TRADEABLE_LTP_MIN  = 30.0         # preferred minimum premium when picking the strike to sell
 MIN_SELL_LTP       = 10.0         # never sell an option cheaper than this
-# Premium band for the option to SELL (0 = off: the Nifty bot sells the first strike beyond the S/R level, as always).
-# When set (Bank Nifty / Sensex profiles), the bot still starts at that level-based strike but walks further out of the
-# money, ignoring MAX_OTM_STRIKES, to the first strike whose premium is at or below SELL_PREMIUM_MAX. It never sells
-# closer to spot than the level-based strike.
+# Premium band for the option to SELL (0 = off: sell the first strike beyond the S/R level). When set, the bot still
+# starts at that level-based strike but walks further out of the money, ignoring MAX_OTM_STRIKES, to the first strike
+# whose premium is at or below SELL_PREMIUM_MAX (and not below TRADEABLE_LTP_MIN; if the walk reaches that first, no
+# trade on that side). It never sells closer to spot than the level-based strike. Directional trades and strangle legs.
+# Owner's Nifty bot: at most Rs 125 (Rahul 2026-12-08: ~Rs 200 premiums moved too fast for the daily loss limit).
+# The Bank Nifty / Sensex paper profiles set their own band (Rs 400-500).
 SELL_PREMIUM_MIN   = 0.0
-SELL_PREMIUM_MAX   = 0.0
+SELL_PREMIUM_MAX   = 125.0
 
 # ── Risk / SL settings ───────────────────────────────────────────
 SL_BUFFER_POINTS   = 50           # spot points beyond trendline = SL
@@ -86,13 +88,14 @@ ENTRY_START_HOUR   = 10
 ENTRY_START_MIN    = 0            # first entry only after 10:00 (avoids opening noise)
 FORCE_EXIT_HOUR    = 14
 FORCE_EXIT_MIN     = 55           # entry window closes at 14:55 — no new trades this late (unchanged)
-EOD_FLATTEN_HOUR   = 15           # 3:15 PM — single full flatten of whatever's open, every day, no
-EOD_FLATTEN_MIN    = 15           # exceptions (directionals AND strangles — purely intraday). 3:25 from 2026-10-14
-                                   # to 2026-12-01, back to 3:15 at Rahul's request; market closes 15:30.
-EOD_FLATTEN_RETRY_AFTER_MIN = 2   # second, identical flatten attempt this many minutes later (3:17). It is a
+EOD_FLATTEN_HOUR   = 15           # 3:25 PM — single full flatten of whatever's open, every day, no
+EOD_FLATTEN_MIN    = 25           # exceptions (directionals AND strangles — purely intraday). 3:15 until 2026-10-14,
+                                   # 3:25 to 2026-12-01, 3:15 to 2026-12-08, back to 3:25 at Rahul's request.
+                                   # The market closes 15:30, so don't go past ~15:27.
+EOD_FLATTEN_RETRY_AFTER_MIN = 2   # second, identical flatten attempt this many minutes later (3:27). It is a
                                    # no-op when nothing is open; it exists for a failed first attempt (chain fetch).
-EOD_VERIFY_AFTER_MIN = 1          # first "did the flatten actually fill?" check this many minutes after it (3:16);
-                                   # another 3 minutes later (3:19) and a final one a minute before the close (3:29)
+EOD_VERIFY_AFTER_MIN = 1          # first "did the flatten actually fill?" check this many minutes after it (3:26);
+                                   # a final one a minute before the close (3:29)
 # Auto re-pricing of a stuck exit (an SL / day-floor / EOD exit the broker has not filled). Each failed
 # fill check re-prices the resting order — or re-places it if it was rejected — more aggressively,
 # never for more than the leg's own size. Set EXIT_CHASE_ENABLED = False to go back to alert-only.
