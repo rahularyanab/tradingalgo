@@ -1569,8 +1569,9 @@ def verify_eod_flatten(final: bool = False):
     _eod_verify = []
 
 
-def _register_strangle(signal, spot, oc, hedge_qty: int = 0):
-    """Store individual strangle leg details for active management."""
+def _register_strangle(signal, spot, oc, hedge_qty: int = 0, hedge_pe_qty: Optional[int] = None):
+    """Store individual strangle leg details for active management. hedge_qty is the call hedge held (and the put hedge,
+    unless hedge_pe_qty says otherwise)."""
     global strangle_legs
     strangle_legs = StrangleLegState(
         ce_strike=signal.call_strike,
@@ -1586,30 +1587,34 @@ def _register_strangle(signal, spot, oc, hedge_qty: int = 0):
         hedge_pe_symbol=signal.hedge_put_symbol,
         hedge_pe_entry_premium=signal.hedge_put_ltp,
         hedge_ce_qty=hedge_qty if signal.hedge_call_symbol else 0,
-        hedge_pe_qty=hedge_qty if signal.hedge_put_symbol else 0,
+        hedge_pe_qty=(hedge_qty if hedge_pe_qty is None else hedge_pe_qty) if signal.hedge_put_symbol else 0,
     )
 
 
 def _enter_strangle(kite, signal, qty: int, spot: float, oc, pyramid_disabled: bool = False) -> bool:
     """
-    Enter both strangle legs: buy each side's far-OTM margin hedge ONCE for the wanted size (when the signal found one; a
-    side without one is sold naked, as on the directional path), then sell the two legs. If one leg sells and the other is
-    refused, the sold one is bought back. A margin refusal is retried at once with fewer lots (see _enter_with_stepdown)
-    with the hedges left in place; if nothing can be sold they are sold back — unless a leg could not be bought back, when
-    they are kept to cover it.
+    Enter both strangle legs: buy each side's far-OTM margin hedge for the wanted size (when the signal found one; a side
+    without one is sold naked, as on the directional path), then sell the two legs. If one leg sells and the other is
+    refused, the sold one is bought back. On a margin refusal, the same rule as the directional entry: first buy
+    HEDGE_ADD_STEP_LOTS more of each hedge and try the same size again, up to HEDGE_MAX_MULTIPLE x the lots per leg
+    (4 per leg: hedges 4 -> 6 -> 8); then step the size down with the hedges kept, and once both legs sell, hedge above
+    HEDGE_MAX_MULTIPLE x the sold lots is sold back. If nothing can be sold the hedges are sold back — unless a leg could
+    not be bought back, when they are kept to cover it.
     Returns True and sets monitor.trade/strangle_legs on success.
     """
     hedges = [(sym, px) for sym, px in ((signal.hedge_call_symbol, signal.hedge_call_ltp),
                                         (signal.hedge_put_symbol, signal.hedge_put_ltp)) if sym]
-    hedge_qty = 0
+    held: dict = {}                                         # hedge symbol -> shares held
     if hedges:
         ok, hedge_qty, err = _enter_with_stepdown(qty, _buy_hedges(kite, hedges), "STRANGLE hedges")
         if not ok:
             send_error_alert(f"Strangle entry failed: {err}")
             _entry_failed(f"strangle entry failed: {err}")
             return False
+        held = {sym: hedge_qty for sym, _ in hedges}
         if ENTRY_MARGIN_RETRIES:
             time.sleep(ENTRY_MARGIN_RETRY_SEC)              # a strangle can't cheaply retry a leg: give the margin a moment
+    first_held = dict(held)
     left_open = []                                          # sold legs that could not be bought back
 
     def attempt(q):
@@ -1624,8 +1629,62 @@ def _enter_strangle(kite, signal, qty: int, spot: float, oc, pyramid_disabled: b
                 left_open.append(sym)
         return False, "; ".join(str(r.error) for r in (ce_res, pe_res) if not r.success), not left_open
 
-    ok, entered, err = _enter_with_stepdown(hedge_qty or qty, attempt, "STRANGLE", kept=hedge_qty)
-    if ok:
+    lot = NIFTY_LOT_SIZE
+    step, floor, add = MARGIN_STEP_LOTS * lot, MARGIN_FLOOR_LOTS * lot, HEDGE_ADD_STEP_LOTS * lot
+    buy_more = _buy_hedges(kite, hedges) if hedges else None
+    q = min(held.values()) if held else qty
+    entered = 0
+    while True:
+        ok, err, clean = attempt(q)
+        if ok:
+            entered = q
+            break
+        if not clean or not _is_margin_error(err):
+            break
+        cap = HEDGE_MAX_MULTIPLE * q
+        if hedges and add > 0 and min(held.values()) < cap:
+            n = min(add, cap - min(held.values()))
+            bought, buy_err, buy_clean = buy_more(n)
+            if bought:
+                for sym in held:
+                    held[sym] += n
+                logger.warning(f"STRANGLE: margin refused {q // lot} lot(s) per leg — bought {n // lot} more of each hedge, "
+                               f"now {min(held.values()) // lot}; trying {q // lot} again")
+                if ENTRY_MARGIN_RETRIES:
+                    time.sleep(ENTRY_MARGIN_RETRY_SEC)
+                continue
+            if not buy_clean:                               # the first hedge was bought and could not be sold back
+                held[hedges[0][0]] += n
+            logger.warning(f"STRANGLE: could not buy more hedge ({buy_err}) — stepping the size down instead")
+            add = 0
+        if q <= floor:
+            break
+        q = max(q - step, floor)
+        logger.warning(f"STRANGLE: margin refused even with {min(held.values() or [0]) // lot} hedge lot(s) a side — "
+                       f"trying {q // lot} lot(s) per leg: {err}")
+
+    if entered:
+        notes = []
+        for sym, px in hedges:
+            surplus = held[sym] - HEDGE_MAX_MULTIPLE * entered if HEDGE_ADD_STEP_LOTS > 0 else 0
+            if surplus > 0:
+                r = _sell_with_margin_retry(kite, sym, surplus, _fresh_ltp(kite, sym) or px)
+                if r.success:
+                    held[sym] -= surplus
+                    notes.append(f"sold back {surplus // lot} surplus lot(s) of {sym}")
+                else:
+                    notes.append(f"{surplus // lot} surplus lot(s) of {sym} could not be sold back and stay until the trade closes")
+                    logger.warning(f"STRANGLE: surplus hedge {sym} x{surplus} not sold back: {r.error}")
+        note = ("\n" + "; ".join(notes).capitalize() + ".") if notes else ""
+        kept = " / ".join(f"{v // lot}" for v in held.values())
+        if entered != qty:
+            logger.warning(f"STRANGLE: entered {entered // lot} of {qty // lot} lot(s) per leg, hedges held {kept}")
+            _post(f"⚠️ *Margin short* — STRANGLE: entered *{entered // lot} of {qty // lot} lot(s)* per leg"
+                  + (f" even with more hedge.\nHedges held: *{kept} lot(s)*, sold when the trade closes." if hedges else ".")
+                  + f"\nNo added size on this trade.{note}")
+        elif held != first_held:
+            _post(f"🛡 *More hedge* — STRANGLE: Zerodha wanted more margin, so each hedge went from "
+                  f"{min(first_held.values()) // lot} to *{kept} lot(s)* and all *{entered // lot} lot(s)* per leg were sold.{note}")
         monitor.set_trade(TradeState(
             action="STRANGLE",
             strike=signal.call_strike,
@@ -1639,7 +1698,8 @@ def _enter_strangle(kite, signal, qty: int, spot: float, oc, pyramid_disabled: b
             lots=entered,
             pyramid_disabled=pyramid_disabled or entered != qty,
         ))
-        _register_strangle(signal, spot, oc, hedge_qty)
+        _register_strangle(signal, spot, oc, held.get(signal.hedge_call_symbol, 0) if signal.hedge_call_symbol else 0,
+                           held.get(signal.hedge_put_symbol, 0) if signal.hedge_put_symbol else 0)
         _feed.trade_entry(monitor.trade, spot, strangle={
             "ce_strike": signal.call_strike, "ce_symbol": signal.call_symbol, "ce_price": signal.call_premium,
             "pe_strike": signal.put_strike, "pe_symbol": signal.put_symbol, "pe_price": signal.put_premium,
@@ -1647,11 +1707,13 @@ def _enter_strangle(kite, signal, qty: int, spot: float, oc, pyramid_disabled: b
         _save_state()
         return True
 
+    if q != qty and not left_open:
+        logger.error(f"STRANGLE: still refused at {q // lot} lot(s) per leg after stepping down from {qty // lot}: {err}")
     if hedges:
         if left_open:
             err = f"{err} | could NOT buy back {', '.join(left_open)} — hedges KEPT to cover it; close both by hand"
         else:
-            err = " | ".join([str(err)] + [_release_hedge(kite, sym, hedge_qty, px)[1] for sym, px in hedges])
+            err = " | ".join([str(err)] + [_release_hedge(kite, sym, held[sym], px)[1] for sym, px in hedges])
     send_error_alert(f"Strangle entry failed: {err}")
     _entry_failed(f"strangle entry failed: {err}")
     return False

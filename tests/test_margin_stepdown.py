@@ -432,5 +432,54 @@ check("surplus hedge cannot be sold back: kept (sold at the close) and you are t
 b = MarginBroker(lambda sold, hedge: False); run(directional(6, False), b)
 check("no hedge found (naked): plain step-down as before, nothing bought", [x for x in flow(b)] == [("S", "SELL", 6), ("S", "SELL", 4), ("S", "SELL", 2)], str(flow(b)))
 
+print("\n[10] strangles: the same rule, both hedges together (4 per leg: hedges 4 -> 6 -> 8, then 2 per leg with 4 kept)")
+
+
+class StrangleMarginBroker(Broker):
+    """Refuses a SELL of either leg unless fits(leg_lots_after, hedge_lots_held_each_side)."""
+    def __init__(self, fits, refuse_second_hedge_after=None):
+        super().__init__({})
+        inner, buys = self.f.request, [0]
+
+        def req(method, url, headers=None, timeout=None, data=None):
+            if url.endswith("placeOrder"):
+                p_ = json.loads(data); s_, side, n = p_["tradingsymbol"], p_["transactiontype"], int(p_["quantity"]) // LOT
+                if side == "BUY" and s_ == HPE:
+                    buys[0] += 1
+                    if refuse_second_hedge_after is not None and buys[0] > refuse_second_hedge_after:
+                        self.log.append((s_, side, n))
+                        return Resp({"status": False, "message": MARGIN_MSG, "errorcode": "AB4036", "data": None})
+                if side == "SELL" and s_ in (CE, PE) and not fits(self.net(s_) + n, min(-self.net(HCE), -self.net(HPE))):
+                    self.log.append((s_, side, n))
+                    return Resp({"status": False, "message": MARGIN_MSG, "errorcode": "AB4036", "data": None})
+            return inner(method, url, headers=headers, timeout=timeout, data=data)
+        self.f.request = req
+        self.client = make_client(self.f, paper=False)[0]
+
+
+hbuys = lambda b, sym: [x[2] for x in b.log if x[0] == sym and x[1] == "BUY"]
+b = StrangleMarginBroker(lambda sold, hedge: True); run(hstrangle, b)
+check("fits at once: each hedge bought once at 4, both legs sold at 4, nothing else", hbuys(b, HCE) == [4] and hbuys(b, HPE) == [4]
+      and main.monitor.trade.lots == 4 * LOT and (main.strangle_legs.hedge_ce_qty, main.strangle_legs.hedge_pe_qty) == (4 * LOT, 4 * LOT) and not posts, str(b.log))
+b = StrangleMarginBroker(lambda sold, hedge: hedge >= 8); run(hstrangle, b)
+check("fits once both hedges are 8: 4 -> 6 -> 8, then 4 per leg sold", hbuys(b, HCE) == [4, 2, 2] and hbuys(b, HPE) == [4, 2, 2]
+      and main.monitor.trade.lots == 4 * LOT and b.net(CE) == 4 and b.net(PE) == 4, str(b.log))
+check("...the trade records 8 of each hedge, pyramiding allowed, one 'more hedge' message", (main.strangle_legs.hedge_ce_qty, main.strangle_legs.hedge_pe_qty) == (8 * LOT, 8 * LOT)
+      and not main.monitor.trade.pyramid_disabled and sum("More hedge" in m for m in posts) == 1 and all(m.count("*") % 2 == 0 for m in posts), str(posts))
+b = StrangleMarginBroker(lambda sold, hedge: sold <= 2 and hedge >= 4); run(hstrangle, b)
+check("4 never fits: hedges to 8, then 2 per leg sold and each hedge trimmed back to 4", main.monitor.trade.lots == 2 * LOT and b.net(CE) == 2 and b.net(PE) == 2
+      and b.net(HCE) == -4 and b.net(HPE) == -4 and (main.strangle_legs.hedge_ce_qty, main.strangle_legs.hedge_pe_qty) == (4 * LOT, 4 * LOT), str(b.log))
+check("...no pyramiding, and the note says 2 of 4 per leg", main.monitor.trade.pyramid_disabled and any("2 of 4" in m and "per leg" in m for m in posts), str(posts))
+b = StrangleMarginBroker(lambda sold, hedge: False); run(hstrangle, b)
+check("nothing fits: both hedges (8 each) sold back, both legs flat, no trade, one failed entry", b.net(HCE) == 0 and b.net(HPE) == 0 and b.net(CE) == 0 and b.net(PE) == 0
+      and hbuys(b, HCE) == [4, 2, 2] and main.monitor.trade is None and entry_guard.count() == 1, str(b.log))
+b = StrangleMarginBroker(lambda sold, hedge: sold <= 2, refuse_second_hedge_after=1); run(hstrangle, b)
+check("put hedge refused when adding: the extra call hedge is sold back, hedges stay even (4 each), size steps down", main.monitor.trade.lots == 2 * LOT
+      and b.net(HCE) == -4 and b.net(HPE) == -4 and hbuys(b, HCE) == [4, 2], str(b.log))
+strangle6 = FinalSignal(**{**hstrangle.__dict__, "strangle_lots": 6})
+b = StrangleMarginBroker(lambda sold, hedge: sold <= 2, refuse_second_hedge_after=1); run(strangle6, b)
+check("...and it does not ask for more hedge again at the smaller sizes (6 -> 4 -> 2 per leg, hedges trimmed 6 -> 4)", main.monitor.trade.lots == 2 * LOT
+      and hbuys(b, HCE) == [6, 2] and b.net(HCE) == -4 and b.net(HPE) == -4, str(b.log))
+
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)
