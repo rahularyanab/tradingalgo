@@ -1727,8 +1727,7 @@ def _enter_strangle(kite, signal, qty: int, spot: float, oc, pyramid_disabled: b
             _entry_failed(f"strangle entry failed: {err}")
             return False
         held = {sym: hedge_qty for sym, _ in hedges}
-        if ENTRY_MARGIN_RETRIES:
-            time.sleep(ENTRY_MARGIN_RETRY_SEC)              # a strangle can't cheaply retry a leg: give the margin a moment
+        time.sleep(ENTRY_MARGIN_RETRY_SEC)                  # a strangle can't cheaply retry a leg: give the margin a moment
     first_held = dict(held)
     left_open = []                                          # sold legs that could not be bought back
 

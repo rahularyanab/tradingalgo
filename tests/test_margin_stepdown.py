@@ -279,8 +279,18 @@ b = Broker({CE: 9, PE: 9}, buy_caps={HPE: 2}); run(hstrangle, b)
 check("strangle: second hedge refused at 4 -> first released, both bought at 2", main.monitor.trade.lots == 2 * LOT and b.net(HCE) == -2 and b.net(HPE) == -2, str(b.log))
 
 print("\n[7] a hedge that registers late: the SELL is retried at the SAME size before stepping down")
+main.HEDGE_ADD_STEP_LOTS = config.HEDGE_ADD_STEP_LOTS
+check("shipped default (10 Dec): NO same-size retries", config.ENTRY_MARGIN_RETRIES == 0)
 main.ENTRY_MARGIN_RETRIES = config.ENTRY_MARGIN_RETRIES
-check("shipped default: 2 same-size retries", config.ENTRY_MARGIN_RETRIES == 2)
+naps_ = []
+_s = main.time.sleep
+main.time.sleep = lambda s: naps_.append(s)
+b = Broker({CE: 2}); run(directional(3, True), b)
+main.time.sleep = _s
+check("a margin refusal adds hedge at once: SELL 3 x, +hedge, SELL 3 x, ... no 2 s waits",
+      [(side, n) for s_, side, n in b.log][:4] == [("BUY", 3), ("SELL", 3), ("BUY", 2), ("SELL", 3)] and config.ENTRY_MARGIN_RETRY_SEC not in naps_, str((b.log, naps_)))
+main.HEDGE_ADD_STEP_LOTS = 0
+main.ENTRY_MARGIN_RETRIES = 2                          # the mechanism itself, still available by setting
 naps = []
 _sleep = main.time.sleep
 main.time.sleep = lambda s: naps.append(s)

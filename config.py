@@ -131,11 +131,12 @@ HEDGE_ADD_STEP_LOTS = 2
 HEDGE_MAX_MULTIPLE  = 2
 
 # ── A hedge that registers late (1 and 3 Dec 2026) ─────────────────
-# The SELL went ~0.1 s after the hedge BUY, Zerodha still asked the unhedged margin, and the bot stepped down for nothing.
-# Now it waits for the hedge to FILL (up to HEDGE_COVER_WAIT_SEC), and a margin refusal of the SELL is retried at the SAME
-# size before any step-down:
-ENTRY_MARGIN_RETRIES   = 2      # this many retries in all per entry...
-ENTRY_MARGIN_RETRY_SEC = 2      # ...this far apart
+# The SELL went ~0.1 s after the hedge BUY and Zerodha still asked the unhedged margin. The bot now waits for the hedge
+# to FILL (up to HEDGE_COVER_WAIT_SEC) before selling, which solved it. Same-size retries of a margin refusal are OFF:
+# from 3 to 10 Dec they ran on 6 entries and never succeeded (identical margin asked each time), costing ~4 s before
+# the hedge was added. A strangle still pauses ENTRY_MARGIN_RETRY_SEC once before its first sell.
+ENTRY_MARGIN_RETRIES   = 0      # same-size retries before adding hedge / stepping down (was 2)
+ENTRY_MARGIN_RETRY_SEC = 2      # their spacing, and the strangle's one pause
 
 # ── A day already in loss (3 Dec 2026) ─────────────────────────────
 # A trade opened with ₹386 left under -DAILY_MAX_LOSS was force-closed 10 minutes later. Once the day has booked a loss, a
