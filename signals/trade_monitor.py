@@ -47,6 +47,8 @@ class TradeState:
                                                       # size and kept through margin step-down and profit booking, until the trade closes
     sl_put:                Optional[float] = None   # strangle put-leg SL (sl_spot_level = call-leg SL)
     peak_unrealised:       float           = 0.0    # highest unrealised profit (₹, at entry_lots) seen so far
+    entry_hedge_pnl:       float           = 0.0    # ₹ booked by hedge bought AND sold back during the entry; added at the first exit
+    order_mark:            int             = 0      # where this trade's orders start in order_manager's log (not persisted)
     closed_leg_pnl:        float           = 0.0    # strangle only: ₹ already booked on a leg that was closed on its own
     entry_lots:            int             = 0      # lot-size snapshot at trade open — keeps the peak
                                                       # calc valid even after a lot-count resize

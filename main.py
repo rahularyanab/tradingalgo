@@ -49,6 +49,7 @@ from publish import signal_feed as _feed
 _paths.ensure_dirs()          # per-instance logs/ and data/ (no-op for the default instance)
 
 from auth.kite_login import load_access_token
+from execution import order_manager as _om
 from execution.order_manager import (
     place_sell_order, place_buy_order, _fresh_ltp, OrderResult, place_buy_limit_exact, modify_order_price, square_off_position,
 )
@@ -66,6 +67,7 @@ from config import (
     DAILY_MAX_LOSS, REENTRY_COOLDOWN_CANDLES, MAX_SAME_DIR_REENTRIES,
     MAX_LOTS_DIRECTIONAL, MAX_LOTS_STRANGLE_LEG, LOW_PREMIUM_THRESHOLD, MARGIN_STEP_LOTS, MARGIN_FLOOR_LOTS,
     DAY_PROFIT_ARM_PNL, DAY_PROFIT_FLOOR, PROTECTED_MAX_LOTS, PROTECTED_DELTA_EST,
+    PROTECTED_MIN_LOTS,
     ENTRY_MARGIN_RETRIES, ENTRY_MARGIN_RETRY_SEC, LOSS_ROOM_SIZING,
     HEDGE_ADD_STEP_LOTS, HEDGE_MAX_MULTIPLE,
     GUARD_INTERVAL_SECONDS, SETTINGS,
@@ -273,6 +275,7 @@ def _record_trade_exit(
     exit_detail: Optional[str] = None,
     model_pnl: Optional[float] = None,
     cover=None,
+    from_fills: bool = False,
 ):
     """Append trade to CSV journal and send Telegram record.
     cover: the buy-back's OrderResult, so a stop exit's fill check can follow the bot's own order.
@@ -280,6 +283,19 @@ def _record_trade_exit(
     # Accumulate today's realised P&L for the DAILY_MAX_LOSS breaker. The day
     # rollover reset lives in run_scan(), so here we only add.
     global _day_realised_pnl
+    if not from_fills:                 # from_fills: the caller already priced it from the order book (a close by hand)
+        seen_main = main_pnl
+        exit_ltp, hedge_exit_ltp, main_pnl, hedge_pnl, changed = _price_exit_from_fills(trade, exit_ltp, hedge_exit_ltp, main_pnl, hedge_pnl)
+        if changed:
+            total_pnl = main_pnl + hedge_pnl
+            if model_pnl is not None:      # hedge sold: matched at its fill. Hedge kept (booking): keep the caller's mark for it
+                model_pnl = (_model_pnl(main_pnl, trade.hedge_entry_premium, hedge_exit_ltp, trade.lots)
+                             if hedge_exit_ltp is not None else model_pnl + (main_pnl - seen_main))
+    held_trade = monitor.trade
+    if held_trade is not None and held_trade.entry_hedge_pnl:          # booked at entry, journaled with the first exit
+        hedge_pnl += held_trade.entry_hedge_pnl
+        total_pnl += held_trade.entry_hedge_pnl
+        held_trade.entry_hedge_pnl = 0.0
     _day_realised_pnl += total_pnl
     _update_day_lock()
 
@@ -563,6 +579,99 @@ def sell_pending_hedges(now: Optional[datetime] = None):
             send_error_alert(f"🚨 Hedge {h['symbol']} x{spare} is still open and the bot has stopped trying — sell it by hand.")
 
 
+# ── Booking at the REAL fill prices (Rahul 2026-12-10) ───────────────
+# The bot used to book P&L at the prices it saw when it decided. On 10 Dec that put ₹5,316 on the day when Zerodha showed
+# ₹4,686, and armed the ₹5,000 profit protection that should not have armed. Entry, add and exit prices now come from the
+# order book; the signal's price is used only if a fill cannot be read.
+
+_accounted: set = set()          # order ids whose fill is already part of a booked entry or exit
+
+
+def _order_fills(kite, ids: list) -> dict:
+    """{order_id: (filled shares, average price)} once the orders are final, or after HEDGE_COVER_WAIT_SEC."""
+    deadline, failures = time.monotonic() + HEDGE_COVER_WAIT_SEC, 0
+    book: dict = {}
+    while ids:
+        try:
+            book = {str(o.get("order_id")): o for o in kite.orders()}
+        except Exception as e:
+            failures += 1
+            logger.warning(f"Could not read the order book for fill prices: {e}")
+        final = all(book.get(i, {}).get("status") in ("COMPLETE", "REJECTED", "CANCELLED") for i in ids)
+        if final or failures >= 3 or time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
+    return {i: (int(book[i].get("filled_quantity") or 0), float(book[i].get("average_price") or 0)) for i in ids if i in book}
+
+
+def _avg_fill(fills: dict, ids: list) -> tuple:
+    """(shares, average price) across `ids`; (0, None) if none of them is known to have filled."""
+    rows = [fills[i] for i in ids if i in fills and fills[i][0] > 0 and fills[i][1] > 0]
+    qty = sum(q for q, _ in rows)
+    return (qty, sum(q * px for q, px in rows) / qty) if qty else (0, None)
+
+
+def _filled_price(kite, result, fallback):
+    """The price one order actually filled at; `fallback` if that cannot be read."""
+    order_id = getattr(result, "order_id", None)
+    if not order_id:
+        return fallback
+    _, price = _avg_fill(_order_fills(kite, [str(order_id)]), [str(order_id)])
+    return price if price is not None else fallback
+
+
+def _entry_fills(kite, since: int, symbols: list) -> dict:
+    """What the orders placed since `since` really did: {symbol: (average sell, average buy, round_trip_pnl)}.
+    round_trip = shares both bought and sold during the entry (surplus hedge sold back, a hedge released, a strangle leg
+    bought back before a retry) — money already booked."""
+    ids = {s: (_om.placed(since, s, "SELL"), _om.placed(since, s, "BUY")) for s in symbols if s}
+    every = [i for sells, buys in ids.values() for i in sells + buys]
+    if not every:
+        return {}
+    fills = _order_fills(kite, every)
+    _accounted.update(every)
+    out = {}
+    for sym, (sells, buys) in ids.items():
+        sold_q, sold_px = _avg_fill(fills, sells)
+        bought_q, bought_px = _avg_fill(fills, buys)
+        trip = min(sold_q, bought_q) * (sold_px - bought_px) if sold_q and bought_q else 0.0
+        out[sym] = (sold_px, bought_px, trip)
+    return out
+
+
+def _book_entry_cost(amount: float) -> None:
+    """An entry that ended with nothing open still booked its round trips (hedge bought and sold back)."""
+    global _day_realised_pnl
+    if amount:
+        logger.info(f"Entry not taken: ₹{amount:,.0f} booked on the hedge/legs that were opened and closed")
+        _day_realised_pnl += amount
+        _update_day_lock()
+
+
+def _price_exit_from_fills(trade: TradeState, exit_ltp, hedge_exit_ltp, main_pnl: float, hedge_pnl: float) -> tuple:
+    """Replace an exit's estimated prices with what the bot's own buy-back and hedge-sale orders filled at.
+    Returns (exit price, hedge exit price, main P&L, hedge P&L, changed)."""
+    since = monitor.trade.order_mark if monitor.trade is not None else 0
+    buys = [i for i in _om.placed(since, trade.symbol, "BUY") if i not in _accounted]
+    sales = [i for i in _om.placed(since, trade.hedge_symbol, "SELL") if i not in _accounted] if trade.hedge_symbol else []
+    if not buys and not sales:
+        return exit_ltp, hedge_exit_ltp, main_pnl, hedge_pnl, False
+    try:
+        fills = _order_fills(_get_kite(), buys + sales)
+    except Exception as e:
+        logger.warning(f"Could not read fill prices for the exit: {e}")
+        return exit_ltp, hedge_exit_ltp, main_pnl, hedge_pnl, False
+    _accounted.update(buys + sales)
+    changed = False
+    _, price = _avg_fill(fills, buys)
+    if price is not None:
+        exit_ltp, main_pnl, changed = price, (trade.entry_premium - price) * trade.lots, True
+    hedge_q, hedge_price = _avg_fill(fills, sales)
+    if hedge_price is not None and trade.hedge_entry_premium is not None:
+        hedge_exit_ltp, hedge_pnl, changed = hedge_price, (hedge_price - trade.hedge_entry_premium) * hedge_q, True
+    return exit_ltp, hedge_exit_ltp, main_pnl, hedge_pnl, changed
+
+
 def _buy_hedges(kite, hedges: list):
     """attempt(q) buying every (symbol, price) hedge at q shares — all of them or none. Returns only once the buys show
     filled (or HEDGE_COVER_WAIT_SEC has passed), so the SELL that follows is margined against them."""
@@ -664,7 +773,7 @@ def _top_up_hedge(kite, oc, opt_type: str, symbol, strike, entry, held: int, nee
     if not r.success:
         send_error_alert(f"{what}: could not buy {short} more of hedge {symbol} ({r.error}) — that part of the position is unhedged.")
         return held, entry
-    _await_hedge_fill(kite, symbol, getattr(r, "order_id", None))
+    price = _filled_price(kite, r, price)
     if entry is not None and price is not None:
         entry = (entry * held + price * short) / (held + short)
     return held + short, entry
@@ -806,15 +915,17 @@ def _update_day_lock():
 
 def _protected_lots(requested_lots: int, sl_distance_pts: float) -> int:
     """Lots allowed for a NEW trade. Normal mode: unchanged. Protected mode:
-    at most PROTECTED_MAX_LOTS, and reduced (down to 1) until the estimated
-    loss at the SL fits inside today's banked profit — so one stop-out
-    cannot take the day below the floor."""
+    at most PROTECTED_MAX_LOTS, and reduced until the estimated loss at the SL
+    fits inside today's banked profit, but never below PROTECTED_MIN_LOTS (2 for
+    the owner: sizes are 2/4/6). At that minimum a stop-out can cost more than
+    was banked; the every-minute day floor still closes the trade at ₹0."""
     if not _day_profit_locked:
         return requested_lots
     lots   = max(1, min(requested_lots, PROTECTED_MAX_LOTS))
+    least  = max(1, min(lots, PROTECTED_MIN_LOTS))
     cushion = _day_realised_pnl - DAY_PROFIT_FLOOR
     loss_per_lot = max(sl_distance_pts, 1.0) * PROTECTED_DELTA_EST * NIFTY_LOT_SIZE
-    while lots > 1 and lots * loss_per_lot > cushion:
+    while lots > least and lots * loss_per_lot > cushion:
         lots -= 1
     return lots
 
@@ -972,6 +1083,7 @@ def _save_state():
             "sl_put":                trade.sl_put,
             "peak_unrealised":       trade.peak_unrealised,
             "closed_leg_pnl":        trade.closed_leg_pnl,
+            "entry_hedge_pnl":       trade.entry_hedge_pnl,
             "entry_lots":            trade.entry_lots,
             "profit_booked_step1":   trade.profit_booked_step1,
             "profit_booked_step2":   trade.profit_booked_step2,
@@ -1099,6 +1211,7 @@ def _restore_positions_from_kite():
         sl_put                 = t.get("sl_put"),
         peak_unrealised        = t.get("peak_unrealised", 0.0),
         closed_leg_pnl         = t.get("closed_leg_pnl", 0.0),
+        entry_hedge_pnl        = t.get("entry_hedge_pnl", 0.0),
         entry_lots             = t.get("entry_lots", t.get("lots", 0)),
         profit_booked_step1    = t.get("profit_booked_step1", False),
         profit_booked_step2    = t.get("profit_booked_step2", False),
@@ -1602,6 +1715,8 @@ def _enter_strangle(kite, signal, qty: int, spot: float, oc, pyramid_disabled: b
     not be bought back, when they are kept to cover it.
     Returns True and sets monitor.trade/strangle_legs on success.
     """
+    since = _om.mark()
+    symbols = [signal.call_symbol, signal.put_symbol, signal.hedge_call_symbol, signal.hedge_put_symbol]
     hedges = [(sym, px) for sym, px in ((signal.hedge_call_symbol, signal.hedge_call_ltp),
                                         (signal.hedge_put_symbol, signal.hedge_put_ltp)) if sym]
     held: dict = {}                                         # hedge symbol -> shares held
@@ -1685,12 +1800,17 @@ def _enter_strangle(kite, signal, qty: int, spot: float, oc, pyramid_disabled: b
         elif held != first_held:
             _post(f"🛡 *More hedge* — STRANGLE: Zerodha wanted more margin, so each hedge went from "
                   f"{min(first_held.values()) // lot} to *{kept} lot(s)* and all *{entered // lot} lot(s)* per leg were sold.{note}")
+        real = _entry_fills(kite, since, symbols)
+        ce_at = real.get(signal.call_symbol, (None, None, 0.0))[0] or signal.call_premium or 0
+        pe_at = real.get(signal.put_symbol, (None, None, 0.0))[0] or signal.put_premium or 0
         monitor.set_trade(TradeState(
             action="STRANGLE",
             strike=signal.call_strike,
             symbol=f"{signal.call_symbol} + {signal.put_symbol}",
             entry_time=datetime.now(),
-            entry_premium=(signal.call_premium or 0) + (signal.put_premium or 0),
+            entry_hedge_pnl=sum(v[2] for v in real.values()),
+            order_mark=since,
+            entry_premium=ce_at + pe_at,
             entry_spot=spot,
             sl_spot_level=signal.call_sl or spot,
             sl_put=signal.put_sl,
@@ -1700,6 +1820,11 @@ def _enter_strangle(kite, signal, qty: int, spot: float, oc, pyramid_disabled: b
         ))
         _register_strangle(signal, spot, oc, held.get(signal.hedge_call_symbol, 0) if signal.hedge_call_symbol else 0,
                            held.get(signal.hedge_put_symbol, 0) if signal.hedge_put_symbol else 0)
+        strangle_legs.ce_entry_premium, strangle_legs.pe_entry_premium = ce_at, pe_at
+        for side, sym in (("ce", signal.hedge_call_symbol), ("pe", signal.hedge_put_symbol)):
+            bought_at = real.get(sym, (None, None, 0.0))[1] if sym else None
+            if bought_at:
+                setattr(strangle_legs, f"hedge_{side}_entry_premium", bought_at)
         _feed.trade_entry(monitor.trade, spot, strangle={
             "ce_strike": signal.call_strike, "ce_symbol": signal.call_symbol, "ce_price": signal.call_premium,
             "pe_strike": signal.put_strike, "pe_symbol": signal.put_symbol, "pe_price": signal.put_premium,
@@ -1714,6 +1839,7 @@ def _enter_strangle(kite, signal, qty: int, spot: float, oc, pyramid_disabled: b
             err = f"{err} | could NOT buy back {', '.join(left_open)} — hedges KEPT to cover it; close both by hand"
         else:
             err = " | ".join([str(err)] + [_release_hedge(kite, sym, held[sym], px)[1] for sym, px in hedges])
+    _book_entry_cost(sum(v[2] for v in _entry_fills(kite, since, symbols).values()))
     send_error_alert(f"Strangle entry failed: {err}")
     _entry_failed(f"strangle entry failed: {err}")
     return False
@@ -1985,7 +2111,7 @@ def _journal_external_close(kite, trade: TradeState, leg: dict):
         + ("" if exit_px is not None else " — no closing fills found, P&L recorded as 0")
     )
     _record_trade_exit(leg_trade, exit_px, hedge_px, main_pnl, hedge_pnl, main_pnl + hedge_pnl, spot,
-                       "MANUAL_EXIT", exit_detail=detail, model_pnl=_model_pnl(main_pnl, leg.get("hedge_entry"), hedge_px, qty))
+                       "MANUAL_EXIT", exit_detail=detail, from_fills=True, model_pnl=_model_pnl(main_pnl, leg.get("hedge_entry"), hedge_px, qty))
     return still_hedged
 
 
@@ -2335,6 +2461,8 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                     send_error_alert(f"Profit-book CE order failed: {r.error}")
                     ce_ok = False
                 else:
+                    ce_exit_ltp = _filled_price(kite, r, ce_exit_ltp)
+                    _accounted.add(str(getattr(r, "order_id", "")))
                     ce_pnl = (legs.ce_entry_premium - (ce_exit_ltp or legs.ce_entry_premium)) * book_qty
             if book_qty > 0 and legs.pe_active:
                 sd = oc.put_data.get(legs.pe_strike)
@@ -2344,6 +2472,8 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                     send_error_alert(f"Profit-book PE order failed: {r.error}")
                     pe_ok = False
                 else:
+                    pe_exit_ltp = _filled_price(kite, r, pe_exit_ltp)
+                    _accounted.add(str(getattr(r, "order_id", "")))
                     pe_pnl = (legs.pe_entry_premium - (pe_exit_ltp or legs.pe_entry_premium)) * book_qty
             if not (ce_ok and pe_ok):
                 # Both legs share a single trade.lots — if only one side's buy-back
@@ -2442,6 +2572,8 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                 ce_add_prem = sd.ltp if sd and sd.ltp > 0 else None
                 if ce_add_prem:
                     r = place_sell_order(kite, legs.ce_symbol, add_qty, price=ce_add_prem)
+                    if r.success:
+                        ce_add_prem = _filled_price(kite, r, ce_add_prem)
                     if not r.success:
                         send_error_alert(f"Pyramid CE add failed: {r.error}")
                         ce_add_prem = None
@@ -2454,6 +2586,8 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
                 pe_add_prem = sd.ltp if sd and sd.ltp > 0 else None
                 if pe_add_prem:
                     r = place_sell_order(kite, legs.pe_symbol, add_qty, price=pe_add_prem)
+                    if r.success:
+                        pe_add_prem = _filled_price(kite, r, pe_add_prem)
                     if not r.success:
                         send_error_alert(f"Pyramid PE add failed: {r.error}")
                         pe_add_prem = None
@@ -2511,6 +2645,7 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
             if not r.success:
                 send_error_alert(f"Pyramid add failed: {r.error}")
                 return
+            add_prem = _filled_price(kite, r, add_prem)
             if trade.hedge_symbol and trade.hedge_strike:
                 monitor.trade.hedge_qty, monitor.trade.hedge_entry_premium = _top_up_hedge(
                     kite, oc, opt_type, trade.hedge_symbol, trade.hedge_strike, trade.hedge_entry_premium,
@@ -2939,24 +3074,33 @@ def run_scan():
                     hedge_ltp    = final.hedge_call_ltp    if is_call else final.hedge_put_ltp
                     hedge_strike = final.hedge_call_strike if is_call else final.hedge_put_strike
                     want         = final.lots * NIFTY_LOT_SIZE
+                    since        = _om.mark()
                     entered, qty, hedge_qty, entry_err = _enter_hedged(
                         kite, final.symbol, final.premium, hedge_sym, hedge_ltp, want,
                         f"{final.action.replace('_', ' ')} {final.strike}")
+                    real         = _entry_fills(kite, since, [final.symbol, hedge_sym])
+                    sold_at      = real.get(final.symbol, (None, None, 0.0))[0] or final.premium or 0
+                    hedge_at     = real.get(hedge_sym, (None, None, 0.0))[1] or hedge_ltp
+                    round_trips  = sum(v[2] for v in real.values())
+                    if not entered:
+                        _book_entry_cost(round_trips)
                     if entered:
                         monitor.set_trade(TradeState(
                             action=final.action,
                             strike=final.strike,
                             symbol=final.symbol,
                             entry_time=datetime.now(),
-                            entry_premium=final.premium or 0,
+                            entry_premium=sold_at,
                             entry_spot=spot,
                             sl_spot_level=final.sl_spot_level or spot,
                             expiry=final.expiry,
                             lots=qty,
                             hedge_symbol=hedge_sym,
                             hedge_strike=hedge_strike,
-                            hedge_entry_premium=hedge_ltp,
+                            hedge_entry_premium=hedge_at,
                             hedge_qty=hedge_qty,
+                            entry_hedge_pnl=round_trips,
+                            order_mark=since,
                             pyramid_disabled=pyramid_disabled_flag or qty != want,
                         ))
                         _feed.trade_entry(monitor.trade, spot, strength=final.strength, min_size=_late_red_day())

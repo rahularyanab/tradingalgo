@@ -182,6 +182,7 @@ DAY_PROFIT_ARM_PNL  = 5000       # ₹ realised today that arms protected mode
 DAY_PROFIT_FLOOR    = 0          # ₹ protected mode: day P&L may not fall below this (0 = stay green)
 PROTECTED_MAX_LOTS  = 4          # protected mode: cap on lots for any NEW trade (reduced down to 1 until it fits
                                   # under the floor — see _protected_lots in main.py)
+PROTECTED_MIN_LOTS  = 2            # ...but never below this (Rahul 2026-12-10: sizes are 2/4/6); 1 for profile instances
 PROTECTED_DELTA_EST = 0.6        # rough option delta used to estimate the loss per lot at the SL
 
 # ── Telegram dashboard wording (display only — never affects entries or exits) ──

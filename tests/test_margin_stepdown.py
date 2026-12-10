@@ -481,5 +481,106 @@ b = StrangleMarginBroker(lambda sold, hedge: sold <= 2, refuse_second_hedge_afte
 check("...and it does not ask for more hedge again at the smaller sizes (6 -> 4 -> 2 per leg, hedges trimmed 6 -> 4)", main.monitor.trade.lots == 2 * LOT
       and hbuys(b, HCE) == [6, 2] and b.net(HCE) == -4 and b.net(HPE) == -4, str(b.log))
 
+print("\n[11] profit is booked at the real fill prices, not the prices the bot saw (10 Dec 2026)")
+import csv
+from types import SimpleNamespace as NS
+from execution import order_manager as OM
+main.JOURNAL_PATH = TMP / "journal_fills.csv"
+main.send_trade_journal_entry = lambda *a, **k: True
+main.HEDGE_COVER_WAIT_SEC = 1
+journal = lambda: list(csv.DictReader(open(main.JOURNAL_PATH)))
+
+
+def with_fills(broker, price_of):
+    """The broker's order book: every accepted order filled in full at price_of(symbol, side)."""
+    OM._PLACED.clear(); main._accounted.clear()          # each fake broker restarts its order numbers; Zerodha never repeats one
+    start = 0
+
+    def orders():
+        return [{"order_id": oid, "tradingsymbol": sy, "status": "COMPLETE", "filled_quantity": n * LOT, "average_price": price_of(sy, side)}
+                for (oid, sy, side), (_, _, n) in zip(OM._PLACED[start:], broker.placed)]
+    broker.client.orders = orders
+    return broker
+
+
+sig = FinalSignal(action="CALL_SELL", strength="MODERATE", score=2, lots=4, strike=K, symbol=CE, premium=120.60, sl_spot_level=f0.spot + 60,
+                  expiry=EXP1.strftime("%d-%b-%Y"), spot_price=f0.spot, hedge_call_symbol=HCE, hedge_call_strike=K + 700, hedge_call_ltp=5.60)
+FILL = {(CE, "SELL"): 118.70, (HCE, "BUY"): 5.65, (CE, "BUY"): 114.525, (HCE, "SELL"): 5.50}
+chain = NS(call_data={K: NS(ltp=114.60), K + 700: NS(ltp=5.55)}, put_data={}, weekly_expiry_date=EXP1.strftime("%d-%b-%Y"))
+main._day_realised_pnl, main._day_profit_locked = 0.0, False
+main._day_pnl_reset_date = datetime.now().date()
+b = with_fills(Broker({}), lambda sy, side: FILL[(sy, side)])
+run(sig, b)
+t = main.monitor.trade
+check("entry premium and hedge price are the fills (118.70 and 5.65), not the signal's 120.60 and 5.60", abs(t.entry_premium - 118.70) < 1e-6 and abs(t.hedge_entry_premium - 5.65) < 1e-6, str((t.entry_premium, t.hedge_entry_premium)))
+main._get_kite = lambda: b.client
+main._close_directional_slice(t, b.client, f0.spot, chain, t.lots, "EOD_FLATTEN", "x")
+row = journal()[-1]
+want_main, want_hedge = (118.70 - 114.525) * 4 * LOT, (5.50 - 5.65) * 4 * LOT
+check("exit and hedge exit are the fills too", row["exit_premium"] in ("114.52", "114.53") and row["hedge_exit_premium"] == "5.50", str(row))
+check("journal P&L = what Zerodha shows", abs(float(row["main_pnl"]) - want_main) <= 1 and abs(float(row["hedge_pnl"]) - want_hedge) <= 1 and abs(float(row["net_pnl"]) - (want_main + want_hedge)) <= 1, str(row))
+check("the day's total (what arms the protection and the loss limit) uses it", abs(main._day_realised_pnl - (want_main + want_hedge)) < 0.01, str(main._day_realised_pnl))
+check("...which is less than the signal prices would have booked", main._day_realised_pnl < (120.60 - 114.60) * 4 * LOT + (5.55 - 5.60) * 4 * LOT)
+
+main._day_realised_pnl = 0.0
+b = Broker({})
+b.client.orders = lambda: (_ for _ in ()).throw(RuntimeError("order book unavailable"))
+run(sig, b)
+check("fills unreadable: the trade is still recorded, at the signal's prices", main.monitor.trade is not None and abs(main.monitor.trade.entry_premium - 120.60) < 1e-6 and abs(main.monitor.trade.hedge_entry_premium - 5.60) < 1e-6)
+
+main.HEDGE_ADD_STEP_LOTS = config.HEDGE_ADD_STEP_LOTS
+sig6 = FinalSignal(**{**sig.__dict__, "lots": 6})
+FILL2 = {(CE, "SELL"): 118.70, (HCE, "BUY"): 6.00, (CE, "BUY"): 100.0, (HCE, "SELL"): 5.00}
+main._day_realised_pnl = 0.0
+b = with_fills(MarginBroker(lambda sold, hedge: sold <= 4 and hedge >= 8), lambda sy, side: FILL2[(sy, side)])
+run(sig6, b)
+t = main.monitor.trade
+trim = 4 * LOT * (5.00 - 6.00)
+check("surplus hedge sold back at a loss during the entry is remembered", abs(t.entry_hedge_pnl - trim) < 0.01 and t.hedge_qty == 8 * LOT, str((t.entry_hedge_pnl, t.hedge_qty)))
+main._get_kite = lambda: b.client
+main._close_directional_slice(t, b.client, f0.spot, chain, t.lots, "EOD_FLATTEN", "x")
+row = journal()[-1]
+want = (118.70 - 100.0) * 4 * LOT + (5.00 - 6.00) * 8 * LOT + trim
+check("...and booked once with the first exit: net equals every fill added up", abs(float(row["net_pnl"]) - want) <= 1 and abs(main._day_realised_pnl - want) < 0.01 and t.entry_hedge_pnl == 0, str((row["net_pnl"], want)))
+
+main._day_realised_pnl = 0.0
+b = with_fills(MarginBroker(lambda sold, hedge: False), lambda sy, side: {(HCE, "BUY"): 6.00, (HCE, "SELL"): 5.00}[(sy, side)])
+run(sig6, b)
+check("entry that never happens: the hedge bought and sold back is still booked in the day", main.monitor.trade is None and abs(main._day_realised_pnl - 12 * LOT * -1.0) < 0.01, str(main._day_realised_pnl))
+main.HEDGE_ADD_STEP_LOTS = 0
+
+main._day_realised_pnl = 0.0
+hs = FinalSignal(**{**hstrangle.__dict__, "call_premium": 120.0, "put_premium": 65.0, "hedge_call_ltp": 5.0, "hedge_put_ltp": 5.0})
+b = with_fills(Broker({}), lambda sy, side: {(CE, "SELL"): 118.0, (PE, "SELL"): 63.5, (HCE, "BUY"): 5.4, (HPE, "BUY"): 5.6}[(sy, side)])
+run(hs, b)
+t, legs = main.monitor.trade, main.strangle_legs
+check("strangle: both legs and both hedges at their fills", t is not None and abs(t.entry_premium - 181.5) < 1e-6 and (legs.ce_entry_premium, legs.pe_entry_premium) == (118.0, 63.5)
+      and abs(legs.hedge_ce_entry_premium - 5.4) < 1e-6 and abs(legs.hedge_pe_entry_premium - 5.6) < 1e-6, str((t, legs)))
+main._day_realised_pnl = 0.0
+b = with_fills(Broker({}), lambda sy, side: FILL[(sy, side)])
+run(sig, b)
+t = main.monitor.trade
+main._get_kite = lambda: b.client
+posted, real_exit = [], main._feed.trade_exit
+main._feed.trade_exit = lambda trade, exit_price, pnl, reason, spot: posted.append((exit_price, pnl))
+main._handle_management_decision(main.ManagementDecision(action=main.PROFIT_BOOK, lots=2, reason="step", score=0), t, f0.spot, None, None, None, chain, None)
+main._feed.trade_exit = real_exit
+booked = (118.70 - 114.525) * 2 * LOT
+check("partial booking: P&L at the fill; the public figure keeps the value of the hedge that is kept", abs(main._day_realised_pnl - booked) < 0.01
+      and abs(posted[0][0] - 114.525) < 1e-6 and abs(posted[0][1] - (booked + (5.55 - 5.65) * 2 * LOT)) < 0.01, str((main._day_realised_pnl, posted)))
+main.HEDGE_COVER_WAIT_SEC = config.HEDGE_COVER_WAIT_SEC
+
+print("\n[12] protection never cuts below 2 lots for the owner (sizes are 2/4/6); 1 for profile instances")
+main._day_profit_locked, main._day_realised_pnl = True, 5317.0
+check("10 Dec 12:45: 6 asked, Rs 5,317 booked, stop 150.6 pts -> 2 lots (was 1)", config.PROTECTED_MIN_LOTS == 2 and main._protected_lots(6, 150.6) == 2, str(main._protected_lots(6, 150.6)))
+check("a bigger cushion still allows more (up to 4)", main._protected_lots(6, 20.0) == 4 and main._protected_lots(4, 20.0) == 4)
+check("a 1-lot signal is not raised", main._protected_lots(1, 150.6) == 1)
+main.PROTECTED_MIN_LOTS = 1
+check("profile rule: down to 1", main._protected_lots(6, 150.6) == 1
+      and userprofile.build(userprofile.parse('[broker]\nname = "zerodha"\n[capital]\ntotal = 1300000\n'), {"MAX_START_LOTS": 3}).config_values["PROTECTED_MIN_LOTS"] == 1)
+main.PROTECTED_MIN_LOTS = config.PROTECTED_MIN_LOTS
+main._day_profit_locked, main._day_realised_pnl = False, 0.0
+check("normal mode untouched", main._protected_lots(6, 150.6) == 6)
+
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)

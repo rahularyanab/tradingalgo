@@ -34,6 +34,23 @@ class OrderResult:
     order_type: str
 
 
+_PLACED: list = []      # (order_id, symbol, "BUY"|"SELL") of every order the broker accepted, oldest first (this process only)
+
+
+def _note(order_id, symbol: str, side: str) -> None:
+    _PLACED.append((str(order_id), symbol, side))
+
+
+def mark() -> int:
+    """A point in the order log; placed() lists what came after it."""
+    return len(_PLACED)
+
+
+def placed(since: int, symbol: str, side: str) -> list:
+    """Ids of the orders accepted since mark() for this symbol and side."""
+    return [oid for oid, sym, s in _PLACED[since:] if sym == symbol and s == side]
+
+
 def place_sell_order(
     kite,
     symbol:   str,
@@ -62,6 +79,7 @@ def place_sell_order(
         order_kwargs["price"] = _tick(price - 2, up=False)
     try:
         order_id = kite.place_order(**order_kwargs)
+        _note(order_id, symbol, "SELL")
         logger.info(f"SELL order placed: {symbol}  qty={quantity}  price={order_kwargs.get('price', 'MARKET')}  order_id={order_id}")
         return OrderResult(True, str(order_id), None, symbol, "SELL", quantity, product)
     except Exception as e:
@@ -97,6 +115,7 @@ def place_buy_order(
         order_kwargs["price"] = _tick(price + 2, up=True)
     try:
         order_id = kite.place_order(**order_kwargs)
+        _note(order_id, symbol, "BUY")
         logger.info(f"BUY order placed: {symbol}  qty={quantity}  price={order_kwargs.get('price', 'MARKET')}  order_id={order_id}")
         return OrderResult(True, str(order_id), None, symbol, "BUY", quantity, product)
     except Exception as e:
@@ -129,6 +148,7 @@ def place_buy_limit_exact(
             order_type       = kite.ORDER_TYPE_LIMIT,
             price            = px,
         )
+        _note(order_id, symbol, "BUY")
         logger.info(f"BUY (chase) order placed: {symbol}  qty={quantity}  price={px}  order_id={order_id}")
         return OrderResult(True, str(order_id), None, symbol, "BUY", quantity, product)
     except Exception as e:
