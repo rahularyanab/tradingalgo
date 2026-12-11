@@ -236,7 +236,17 @@ def caption(d: dict, day: date) -> str:
 
 # ── posting ──────────────────────────────────────────────────────────────────
 
-def post_x(png: bytes, text: str, creds: dict, http=None) -> str:
+def last_close_id(day: date) -> Optional[str]:
+    """The X id of today's last trade-close post (the card quotes it), from the X poster's cursor."""
+    try:
+        d = json.loads(X.CURSOR.read_text()).get("day", {})
+    except (FileNotFoundError, ValueError):
+        return None
+    pid = d.get("last_close_id") if d.get("date") == day.isoformat() else None
+    return pid if pid and str(pid).isdigit() else None
+
+
+def post_x(png: bytes, text: str, creds: dict, quote_id: Optional[str] = None, http=None) -> str:
     http = http or requests
     url = "https://api.x.com/2/media/upload"
     r = http.post(url, files={"media": ("day.png", png, "image/png")},
@@ -245,11 +255,10 @@ def post_x(png: bytes, text: str, creds: dict, http=None) -> str:
     if r.status_code >= 300:
         raise RuntimeError(f"X media upload HTTP {r.status_code}: {r.text[:200]}")
     media_id = r.json()["data"]["id"]
-    r = http.post(X.POST_URL, json={"text": text, "media": {"media_ids": [media_id]}}, timeout=(5, 30),
-                  headers={"Authorization": X.oauth_header("POST", X.POST_URL, creds), "Content-Type": "application/json"})
-    if r.status_code >= 300:
-        raise RuntimeError(f"X post HTTP {r.status_code}: {r.text[:200]}")
-    return r.json()["data"]["id"]
+    ok, _, detail = X.send_json({"text": text, "media": {"media_ids": [media_id]}}, creds, quote_id, http=http)
+    if not ok:
+        raise RuntimeError(f"X post {detail}")
+    return detail
 
 
 def post_telegram(png: bytes, text: str, http=None) -> int:
@@ -286,7 +295,8 @@ def run(day: date, do_post: bool, margin_of=kite_margin, x_post=post_x, tg_post=
     creds, live = X.load_env()
     if "x" not in done and live:
         try:
-            done["x"] = x_post(png, text, creds)
+            q = last_close_id(day)
+            done["x"] = x_post(png, text, creds, q) if q else x_post(png, text, creds)
         except Exception as e:                               # noqa: BLE001
             out["x_error"] = str(e)
     if "tg" not in done:

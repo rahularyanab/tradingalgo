@@ -122,5 +122,16 @@ tid = DC.post_x(b"\x89PNG..", "hi #Nifty", {"api_key": "k", "api_secret": "s", "
 check("X: upload the image, then a post carrying its media id", tid == "T5" and "media/upload" in h.seen[0][0]
       and h.seen[1][1]["json"] == {"text": "hi #Nifty", "media": {"media_ids": ["M9"]}})
 
+h = FakeHTTP()
+tid = DC.post_x(b"\x89PNG..", "hi", {"api_key": "k", "api_secret": "s", "access_token": "t", "access_secret": "u"}, "4242", http=h)
+check("card quotes the day's last close post", h.seen[1][1]["json"] == {"text": "hi", "media": {"media_ids": ["M9"]},
+                                                                       "quote_tweet_id": "4242"}, h.seen[1][1]["json"])
+X.CURSOR.write_text(json.dumps({"day": {"date": "2026-11-26", "last_close_id": "999"}}))
+check("last close id read for the same day", DC.last_close_id(date(2026, 11, 26)) == "999")
+check("another day's close id is ignored", DC.last_close_id(date(2026, 11, 27)) is None)
+X.CURSOR.write_text(json.dumps({"day": {"date": "2026-11-26", "last_close_id": "dry-seq-5-EXIT"}}))
+check("a dry-run id is never quoted", DC.last_close_id(date(2026, 11, 26)) is None)
+X.CURSOR.unlink()
+
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)

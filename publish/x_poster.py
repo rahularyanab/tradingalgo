@@ -13,6 +13,9 @@ Daily plan (market days only — weekdays not listed in publish/nse_holidays.txt
     15:35        day closed — ONLY on a day with no trade posted; on a trade day the 15:47 day card
                  (publish/day_card.py, its own post outside the cap) is the summary, with month so far
 Typical trade day: quote + open + booking + close + card = 5; at most 9 + card = 10.
+Quote chain (Rahul, 2026-12-12): a trade's CLOSE post quotes its OPEN post, and the day card quotes
+the day's last close post, so entry → exit → day result read as one chain. If X refuses a quote,
+the post goes out as a reply to that post instead (still linked), and failing that, on its own.
 An add or booking that leaves the model size unchanged (whole-lot rounding) gets no post.
 Switched off (flags below, kept for later): the 09:00 greeting, the 09:15 scan, hourly P&L lines,
 and the text close on trade days.
@@ -351,18 +354,43 @@ def oauth_header(method: str, url: str, creds: dict, extra_params: Optional[dict
     return "OAuth " + ", ".join(f'{_enc(k)}="{_enc(v)}"' for k, v in sorted(oauth.items()))
 
 
-def post_to_x(text: str, creds: dict) -> tuple[bool, bool, str]:
-    """Returns (ok, retryable, detail)."""
-    try:
-        r = requests.post(POST_URL, json={"text": text}, timeout=20,
+def link_variants(body: dict, quote_id: Optional[str]) -> list:
+    """Bodies to try in order: quoting quote_id, then replying to it, then plain (X refused both)."""
+    if not quote_id or not str(quote_id).isdigit():
+        return [body]
+    return [{**body, "quote_tweet_id": str(quote_id)},
+            {**body, "reply": {"in_reply_to_tweet_id": str(quote_id)}},
+            body]
+
+
+def send_json(body: dict, creds: dict, quote_id: Optional[str] = None, http=None) -> tuple[bool, bool, str]:
+    """POST /2/tweets, linking to quote_id when given. Returns (ok, retryable, detail)."""
+    http = http or requests
+    variants = link_variants(body, quote_id)
+    detail = ""
+    for i, b in enumerate(variants):
+        try:
+            r = http.post(POST_URL, json=b, timeout=20,
                           headers={"Authorization": oauth_header("POST", POST_URL, creds),
                                    "Content-Type": "application/json"})
-    except requests.RequestException as e:
-        return False, True, f"network: {e}"
-    if r.status_code in (200, 201):
-        return True, False, r.json().get("data", {}).get("id", "")
-    retryable = r.status_code == 429 or r.status_code >= 500
-    return False, retryable, f"HTTP {r.status_code}: {r.text[:300]}"
+        except requests.RequestException as e:
+            return False, True, f"network: {e}"
+        if r.status_code in (200, 201):
+            if i:
+                logger.warning(f"X refused the {'quote' if i == 1 else 'quote and the reply'} "
+                               f"({detail}); posted {'as a reply' if i == 1 else 'on its own'}")
+            return True, False, r.json().get("data", {}).get("id", "")
+        detail = f"HTTP {r.status_code}: {r.text[:300]}"
+        if r.status_code == 429 or r.status_code >= 500:
+            return False, True, detail
+        if r.status_code not in (400, 403) or i == len(variants) - 1:
+            return False, False, detail
+    return False, False, detail
+
+
+def post_to_x(text: str, creds: dict, quote_id: Optional[str] = None) -> tuple[bool, bool, str]:
+    """Returns (ok, retryable, detail); detail is the new post id on success."""
+    return send_json({"text": text}, creds, quote_id)
 
 
 def load_env() -> tuple[dict, bool]:
@@ -445,28 +473,34 @@ class _Retry(Exception):
     pass
 
 
-def _send(text: str, cur: dict, creds: dict, live: bool, poster, tag: str) -> bool:
-    """Post (or dry-run) one text. True = done and counted. False = permanently skipped.
+def _send(text: str, cur: dict, creds: dict, live: bool, poster, tag: str, quote_id: Optional[str] = None):
+    """Post (or dry-run) one text, quoting quote_id if given. Returns the new post's id (live), a
+    "dry-…" id (dry run) — both truthy — or False when permanently skipped.
     Raises _Retry for a temporary failure (nothing is counted or advanced)."""
     if cur["day"]["posts"] >= DAILY_CAP:
         logger.warning(f"{tag}: daily cap {DAILY_CAP} reached — not posted")
         return False
+    post_id = f"dry-{tag.replace(' ', '-')}"
+    if quote_id and not str(quote_id).isdigit():
+        quote_id = None                                  # a dry-run id (mode switched mid-trade): nothing to quote
     if live:
-        ok, retryable, detail = poster(text, creds)
+        ok, retryable, detail = poster(text, creds, quote_id) if quote_id else poster(text, creds)
         if not ok and retryable:
             logger.warning(f"{tag}: will retry — {detail}")
             raise _Retry()
         if not ok:
             logger.error(f"{tag}: X refused, skipping — {detail}\n{text}")
             return False
-        logger.info(f"{tag}: posted {detail}")
+        logger.info(f"{tag}: posted {detail}" + (f" quoting {quote_id}" if quote_id else ""))
+        post_id = detail or post_id
     else:
         DRYRUN_LOG.parent.mkdir(parents=True, exist_ok=True)
         with open(DRYRUN_LOG, "a") as f:
-            f.write(f"--- {tag} {now_ist().isoformat(timespec='seconds')}\n{text}\n\n")
+            f.write(f"--- {tag} {now_ist().isoformat(timespec='seconds')}"
+                    f"{f' (quoting {quote_id})' if quote_id else ''}\n{text}\n\n")
         logger.info(f"{tag}: DRY RUN (see {DRYRUN_LOG.name})")
     cur["day"]["posts"] += 1
-    return True
+    return post_id
 
 
 def _model_day(ev: dict, cur: dict) -> tuple[int, Optional[int]]:
@@ -499,8 +533,10 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
         book[pid or "?"] = {**F.new_position(ev), "announced": False}
         # room for this entry AND its later exit, on top of the reserve
         if today_event and _room(cur, extra_reserved=1):
-            if _send(entry_text(ev, age > LATE_AFTER), cur, creds, live, poster, tag):
+            sent = _send(entry_text(ev, age > LATE_AFTER), cur, creds, live, poster, tag)
+            if sent:
                 book[pid or "?"]["announced"] = True
+                book[pid or "?"]["post_id"] = sent             # the close will quote this post
                 day["last_trade_post"] = ts.isoformat()
                 day["trade_posts"] = day.get("trade_posts", 0) + 1
         elif today_event:
@@ -544,8 +580,11 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
         book.pop(pid, None)
         if today_event and announced:
             # this exit was reserved for: post it even when the cap is tight (only the hard cap stops it)
-            _send(exit_text(ev, result_rs, lots, age > LATE_AFTER), cur, creds, live, poster, tag)
+            sent = _send(exit_text(ev, result_rs, lots, age > LATE_AFTER), cur, creds, live, poster, tag,
+                         quote_id=pos.get("post_id"))
             day["last_trade_post"] = ts.isoformat()
+            if sent:
+                day["last_close_id"] = sent                    # the day card quotes the day's last close
         return
 
     if t == "SCAN":

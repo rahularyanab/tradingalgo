@@ -42,9 +42,15 @@ def check(name, cond, detail=""):
 SENT = []
 
 
-def fake_send(text, creds):
+QUOTED = {}                                      # post id → the id it quoted
+
+
+def fake_send(text, creds, quote_id=None):
     SENT.append((CLOCK[0].strftime("%H:%M"), text))
-    return True, False, f"id{len(SENT)}"
+    pid = f"{1000 + len(SENT)}"
+    if quote_id:
+        QUOTED[pid] = quote_id
+    return True, False, pid
 
 
 def reset(tag):
@@ -260,11 +266,11 @@ at(2026, 12, 3, 11, 0); feed.trade_exit(t, 50.0, 19500.0, "TARGET", 24200)
 calls = {"n": 0}
 
 
-def flaky(text, c):
+def flaky(text, c, quote_id=None):
     calls["n"] += 1
     if calls["n"] == 1:
         return False, True, "HTTP 429"
-    return fake_send(text, c)
+    return fake_send(text, c, quote_id)
 
 
 tick(poster=flaky)
@@ -461,6 +467,61 @@ check("signal feed writes the flag only when set", '"min_size": true' in feed.OU
 
 xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS = FULL
 xp.QUOTE_FROM = xp.QUOTE_UNTIL = xp.dtime(0, 0)
+
+# ── 8. quote chain: close quotes its entry; X refusing a quote falls back to a reply ──
+print("quote chain")
+check("no quote id → one plain body", xp.link_variants({"text": "t"}, None) == [{"text": "t"}])
+check("dry-run id is never quoted", xp.link_variants({"text": "t"}, "dry-seq-3-ENTRY") == [{"text": "t"}])
+v = xp.link_variants({"text": "t"}, "123")
+check("quote, then reply, then plain", v == [{"text": "t", "quote_tweet_id": "123"},
+                                             {"text": "t", "reply": {"in_reply_to_tweet_id": "123"}}, {"text": "t"}], v)
+
+
+class _R:
+    def __init__(self, code, body=None): self.status_code, self._b, self.text = code, body or {}, json.dumps(body or {})
+    def json(self): return self._b
+
+
+class _HTTP:
+    def __init__(self, codes): self.codes, self.bodies = list(codes), []
+    def post(self, url, json=None, **kw):
+        self.bodies.append(json); c = self.codes.pop(0)
+        return _R(c, {"data": {"id": "77"}} if c in (200, 201) else {"detail": "no"})
+
+
+creds = {"api_key": "k", "api_secret": "s", "access_token": "t", "access_secret": "u"}
+h = _HTTP([201]); ok = xp.send_json({"text": "x"}, creds, "55", http=h)
+check("quote accepted first time", ok == (True, False, "77") and h.bodies == [{"text": "x", "quote_tweet_id": "55"}])
+h = _HTTP([400, 201]); ok = xp.send_json({"text": "x"}, creds, "55", http=h)
+check("quote refused (400) → posted as a reply", ok[0] and h.bodies[1] == {"text": "x", "reply": {"in_reply_to_tweet_id": "55"}})
+h = _HTTP([403, 400, 201]); ok = xp.send_json({"text": "x"}, creds, "55", http=h)
+check("quote and reply refused → posted on its own", ok[0] and h.bodies[2] == {"text": "x"})
+h = _HTTP([429]); ok = xp.send_json({"text": "x"}, creds, "55", http=h)
+check("rate limit → retry later, no fallback post", ok[:2] == (False, True) and len(h.bodies) == 1)
+h = _HTTP([401]); ok = xp.send_json({"text": "x"}, creds, "55", http=h)
+check("auth error → no fallback, not retried", ok[:2] == (False, False) and len(h.bodies) == 1)
+
+# live run: an announced trade's close quotes the entry post; the day remembers the close id
+reset("quote"); QUOTED.clear()
+at(2026, 12, 14, 10, 0)
+cur = {"seq": 0, "book": {}, "history": {}}
+xp._today(cur, CLOCK[0])
+day_ev = lambda seq, **kw: {"seq": seq, "ts": CLOCK[0].isoformat(), **kw}
+entry = day_ev(1, type="ENTRY", position_id="P1", structure="DIRECTIONAL", strength="MODERATE", spot=26000,
+               sl_spot=26100, legs=[{"leg": "CE", "strike": 26100, "price": 80.0, "qty": 130}],
+               hedge={"strike": 26700, "price": 5.0})
+try:
+    xp._handle(entry, cur, CLOCK[0], set(), creds, True, fake_send)
+    entry_id = cur["book"]["P1"].get("post_id")
+    at(2026, 12, 14, 11, 0)
+    exit_ev = day_ev(2, type="EXIT", position_id="P1", structure="DIRECTIONAL", leg="CE", strike=26100,
+                     exit_price=40.0, reason="PROFIT_BOOK", points=40.0, position_closed=True, qty=130)
+    xp._handle(exit_ev, cur, CLOCK[0], set(), creds, True, fake_send)
+    close_id = cur["day"].get("last_close_id")
+    check("entry post id kept for the close", entry_id == "1001", entry_id)
+    check("close post quotes the entry post", QUOTED.get(close_id) == entry_id, (close_id, QUOTED))
+except Exception as e:                                         # noqa: BLE001
+    check(f"live quote chain ran ({e!r})", False)
 
 # ── 7. credentials ────────────────────────────────────────────────────────────
 print("credentials")
