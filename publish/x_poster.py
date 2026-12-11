@@ -13,9 +13,9 @@ Daily plan (market days only — weekdays not listed in publish/nse_holidays.txt
     15:35        day closed — ONLY on a day with no trade posted; on a trade day the 15:47 day card
                  (publish/day_card.py, its own post outside the cap) is the summary, with month so far
 Typical trade day: quote + open + booking + close + card = 5; at most 9 + card = 10.
-Quote chain (Rahul, 2026-12-12): a trade's CLOSE post quotes its OPEN post, and the day card quotes
-the day's last close post, so entry → exit → day result read as one chain. If X refuses a quote,
-the post goes out as a reply to that post instead (still linked), and failing that, on its own.
+Quote chains (Rahul, 2026-12-12): a trade's CLOSE post quotes its OPEN post; separately, each day
+card (publish/day_card.py) quotes the PREVIOUS day card, so the daily P&L posts form one track-record
+chain. If X refuses a quote, the post goes out as a reply to that post instead, then on its own.
 An add or booking that leaves the model size unchanged (whole-lot rounding) gets no post.
 Switched off (flags below, kept for later): the 09:00 greeting, the 09:15 scan, hourly P&L lines,
 and the text close on trade days.
@@ -583,8 +583,6 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
             sent = _send(exit_text(ev, result_rs, lots, age > LATE_AFTER), cur, creds, live, poster, tag,
                          quote_id=pos.get("post_id"))
             day["last_trade_post"] = ts.isoformat()
-            if sent:
-                day["last_close_id"] = sent                    # the day card quotes the day's last close
         return
 
     if t == "SCAN":

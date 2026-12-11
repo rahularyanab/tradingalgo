@@ -197,8 +197,11 @@ def render(d: dict, day: date) -> bytes:
         g.text((520, y), f"{t['lots']}" + (" each" if t["structure"] == "STRANGLE" else ""), font=_font(20), fill=INK)
         ent = " / ".join(f"{l['entry']:.2f}" if l["entry"] else "—" for l in t["legs"])
         ext = " / ".join(f"{l['exit']:.2f}" if l["exit"] else "mkt" for l in t["legs"])
-        g.text((620, y), ent, font=_font(20, mono=True), fill=INK)
-        g.text((770, y), ext, font=_font(20, mono=True), fill=INK)
+        for x, txt, width in ((620, ent, 140), (770, ext, 180)):
+            size = 20
+            while size > 12 and g.textlength(txt, font=_font(size, mono=True)) > width:
+                size -= 1                                    # two strangle prices: shrink, never overlap
+            g.text((x, y + (20 - size) // 2), txt, font=_font(size, mono=True), fill=INK)
         g.text((960, y), _rs(t["rs"]), font=_font(20, True), fill=GREEN if t["rs"] >= 0 else RED)
         y += 36
     if len(d["trades"]) > 4:
@@ -236,14 +239,16 @@ def caption(d: dict, day: date) -> str:
 
 # ── posting ──────────────────────────────────────────────────────────────────
 
-def last_close_id(day: date) -> Optional[str]:
-    """The X id of today's last trade-close post (the card quotes it), from the X poster's cursor."""
+def prev_card_id(day: date) -> Optional[str]:
+    """X id of the most recent earlier day card (Rahul, 2026-12-12: each day card quotes the previous
+    one, so followers can walk back through every posted day's P&L)."""
     try:
-        d = json.loads(X.CURSOR.read_text()).get("day", {})
+        st = json.loads(STATE.read_text())
     except (FileNotFoundError, ValueError):
         return None
-    pid = d.get("last_close_id") if d.get("date") == day.isoformat() else None
-    return pid if pid and str(pid).isdigit() else None
+    earlier = [(k, v.get("x")) for k, v in st.items()
+               if k < day.isoformat() and str(v.get("x") or "").isdigit()]
+    return max(earlier)[1] if earlier else None
 
 
 def post_x(png: bytes, text: str, creds: dict, quote_id: Optional[str] = None, http=None) -> str:
@@ -295,7 +300,7 @@ def run(day: date, do_post: bool, margin_of=kite_margin, x_post=post_x, tg_post=
     creds, live = X.load_env()
     if "x" not in done and live:
         try:
-            q = last_close_id(day)
+            q = prev_card_id(day)
             done["x"] = x_post(png, text, creds, q) if q else x_post(png, text, creds)
         except Exception as e:                               # noqa: BLE001
             out["x_error"] = str(e)

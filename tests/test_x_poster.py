@@ -517,7 +517,7 @@ try:
     exit_ev = day_ev(2, type="EXIT", position_id="P1", structure="DIRECTIONAL", leg="CE", strike=26100,
                      exit_price=40.0, reason="PROFIT_BOOK", points=40.0, position_closed=True, qty=130)
     xp._handle(exit_ev, cur, CLOCK[0], set(), creds, True, fake_send)
-    close_id = cur["day"].get("last_close_id")
+    close_id = f"{1000 + len(SENT)}"                     # the fake's id for the last post sent
     check("entry post id kept for the close", entry_id == "1001", entry_id)
     check("close post quotes the entry post", QUOTED.get(close_id) == entry_id, (close_id, QUOTED))
 except Exception as e:                                         # noqa: BLE001

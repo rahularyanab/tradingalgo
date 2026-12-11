@@ -124,14 +124,26 @@ check("X: upload the image, then a post carrying its media id", tid == "T5" and 
 
 h = FakeHTTP()
 tid = DC.post_x(b"\x89PNG..", "hi", {"api_key": "k", "api_secret": "s", "access_token": "t", "access_secret": "u"}, "4242", http=h)
-check("card quotes the day's last close post", h.seen[1][1]["json"] == {"text": "hi", "media": {"media_ids": ["M9"]},
-                                                                       "quote_tweet_id": "4242"}, h.seen[1][1]["json"])
-X.CURSOR.write_text(json.dumps({"day": {"date": "2026-11-26", "last_close_id": "999"}}))
-check("last close id read for the same day", DC.last_close_id(date(2026, 11, 26)) == "999")
-check("another day's close id is ignored", DC.last_close_id(date(2026, 11, 27)) is None)
-X.CURSOR.write_text(json.dumps({"day": {"date": "2026-11-26", "last_close_id": "dry-seq-5-EXIT"}}))
-check("a dry-run id is never quoted", DC.last_close_id(date(2026, 11, 26)) is None)
-X.CURSOR.unlink()
+check("card body carries the quote id", h.seen[1][1]["json"] == {"text": "hi", "media": {"media_ids": ["M9"]},
+                                                              "quote_tweet_id": "4242"}, h.seen[1][1]["json"])
+DC.STATE.write_text(json.dumps({"2026-12-10": {"x": "111", "tg": 1}, "2026-12-11": {"x": "222", "tg": 2},
+                                "2026-12-14": {"tg": 3}}))
+check("Monday's card quotes Friday's card", DC.prev_card_id(date(2026, 12, 14)) == "222")
+check("Friday's card quotes Thursday's (never a later one)", DC.prev_card_id(date(2026, 12, 11)) == "111")
+check("first card ever: nothing to quote", DC.prev_card_id(date(2026, 12, 10)) is None)
+check("a day whose X post failed is skipped", DC.prev_card_id(date(2026, 12, 15)) == "222")
+DC.STATE.unlink()
+qcalls = []
+xq = lambda png, text, creds, quote_id=None: qcalls.append(quote_id) or "X9"
+DC.STATE.write_text(json.dumps({"2026-11-25": {"x": "555", "tg": 1}}))
+X.ENV_FILE.write_text("X_API_KEY=a\nX_API_SECRET=b\nX_ACCESS_TOKEN=c\nX_ACCESS_SECRET=d\nX_LIVE=1\n")
+DC.run(date(2026, 11, 26), True, margin_of=lambda p, l: 1.0, x_post=xq, tg_post=tp)
+check("run() quotes the previous day card", qcalls == ["555"], qcalls)
+DC.STATE.unlink()
+strangle = {**d, "trades": [{"opened": "10:00", "closed": "10:48", "structure": "STRANGLE", "lots": 1, "rs": -988,
+                             "legs": [{"strike": 26000, "leg": "CE", "entry": 60.55, "exit": 98.10},
+                                      {"strike": 25650, "leg": "PE", "entry": 110.95, "exit": 147.05}]}]}
+check("a strangle row renders", DC.render(strangle, date(2026, 12, 11))[:4] == b"\x89PNG")
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)
