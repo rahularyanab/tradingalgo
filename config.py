@@ -138,6 +138,13 @@ HEDGE_MAX_MULTIPLE  = 2
 ENTRY_MARGIN_RETRIES   = 0      # same-size retries before adding hedge / stepping down (was 2)
 ENTRY_MARGIN_RETRY_SEC = 2      # their spacing, and the strangle's one pause
 
+# ── Public plans' own daily stop (Rahul 13 Dec 2026) ───────────────
+# What followers copy (publish/follow.py) is a fixed size, not what the bot filled: on 11 Dec the 3/2/1 plan held
+# 3 lots while the bot held 1, and lost ₹15,478. When a plan's day P&L (booked + open) reaches its stop, the feed tells
+# that plan to exit at the current price and take no more trades that day. The bot's own position, limits and journal
+# are untouched (so the per-lot track-record page, built from the journal, is NOT affected).
+PLAN_DAILY_STOP = {"standard": 5000, "small": 5000}      # ₹ per plan; {} switches it off
+
 # ── A day already in loss (3 Dec 2026) ─────────────────────────────
 # A trade opened with ₹386 left under -DAILY_MAX_LOSS was force-closed 10 minutes later. Once the day has booked a loss, a
 # new trade is cut until its estimated loss at the stop (stop distance x PROTECTED_DELTA_EST x lot size) fits the room left,

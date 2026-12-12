@@ -65,6 +65,17 @@ def build(events: list, margin_of: Optional[Callable] = None) -> dict:
             pos["_peak_lots"] = st["n"]
             pos["_opened"] = ev["ts"]
             positions[pid] = pos
+        elif t == "PLAN_STOP" and ev.get("plan") == PLAN and ev.get("legs") and pid in positions:
+            pos = positions[pid]
+            F.stop_plan(pos, PLAN, ev.get("slice_rs") or 0)
+            for l in ev["legs"]:
+                f = pos["_fill"][l["leg"]]
+                f["out_lots"] += l["lots"]
+                if l.get("price"):
+                    f["out_val"] += l["price"] * l["lots"]
+                    f["out_known"] += l["lots"]
+            pos["_closed"] = ev["ts"]                        # the plan closed here, not when the bot does
+            marks.append(booked + round(F.realised(pos, PLAN)))
         elif t in ("ADD", "EXIT") and pid in positions:
             pos = positions[pid]
             res = F.step(pos, ev)[PLAN]
@@ -81,6 +92,9 @@ def build(events: list, margin_of: Optional[Callable] = None) -> dict:
                         f["out_known"] += -d
             pos["_peak_lots"] = max(pos["_peak_lots"], F.open_lots(pos, PLAN))
             if t == "EXIT" and ev.get("position_closed"):
+                if F.is_skipped(pos, PLAN):                  # entered after the plan's daily stop: not its trade
+                    positions.pop(pid)
+                    continue
                 rs = round(F.realised(pos, PLAN))
                 booked += rs
                 legs = []
@@ -96,7 +110,7 @@ def build(events: list, margin_of: Optional[Callable] = None) -> dict:
                     except Exception:                        # noqa: BLE001 — a missing margin never blocks the card
                         margin = None
                 trades.append({"structure": pos["structure"], "grade": pos.get("grade"), "lots": pos["_peak_lots"],
-                               "legs": legs, "rs": rs, "opened": pos["_opened"][11:16], "closed": ev["ts"][11:16],
+                               "legs": legs, "rs": rs, "opened": pos["_opened"][11:16], "closed": pos.get("_closed", ev["ts"])[11:16],
                                "margin": margin, "hedged": bool(pos.get("hedge"))})
                 positions.pop(pid)
         elif t == "PNL_SNAPSHOT":

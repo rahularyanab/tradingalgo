@@ -153,6 +153,13 @@ def _fmt_pnl(p: float) -> str:
     return f"+₹{p:,.0f}" if p >= 0 else f"−₹{abs(p):,.0f}"
 
 
+def _mark_prices(trade: TradeState, current_ltp, strangle_ce_ltp, strangle_pe_ltp) -> dict:
+    """{leg: LTP} of the sold leg(s), for the public feed's daily-stop post."""
+    if trade.action == "STRANGLE":
+        return {"CE": strangle_ce_ltp, "PE": strangle_pe_ltp}
+    return {"CE" if trade.action == "CALL_SELL" else "PE": current_ltp}
+
+
 def _current_unrealised(trade: TradeState, sl, current_ltp, strangle_ce_ltp, strangle_pe_ltp):
     """Unrealised P&L (₹) of the currently open position at its REAL current
     size — main leg(s) only, no hedge netting (same convention as the
@@ -2301,7 +2308,7 @@ def guard_check():
             unrealised = _current_unrealised(trade, strangle_legs, cur, ce, pe)
             if unrealised is None:
                 return
-            _feed.mark(unrealised, spot)
+            _feed.mark(unrealised, spot, _mark_prices(trade, cur, ce, pe))
             total_today = _day_realised_pnl + unrealised
             if total_today <= _day_floor():
                 decision = _floor_breach_decision(total_today, unrealised)
@@ -2969,7 +2976,8 @@ def run_scan():
             # letting it ride to its own point-based SL (which can be well
             # past the cap at larger, pyramided lot sizes).
             unrealised_now = _current_unrealised(trade, strangle_legs, current_ltp, strangle_ce_ltp, strangle_pe_ltp)
-            _feed.mark(unrealised_now, spot)
+            _feed.mark(unrealised_now, spot,
+                       _mark_prices(trade, current_ltp, strangle_ce_ltp, strangle_pe_ltp))
             if unrealised_now is not None:
                 total_today = _day_realised_pnl + unrealised_now
                 if total_today <= _day_floor():

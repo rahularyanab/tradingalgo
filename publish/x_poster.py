@@ -293,6 +293,22 @@ def partial_text(ev: dict, pos: dict, deltas: dict, slice_rs: Optional[int], lat
     return _fit("\n".join(lines))
 
 
+def stop_text(ev: dict, late: bool) -> str:
+    """The plan's own daily stop fired (PLAN_STOP): exit what is open and take nothing more today."""
+    limit = f"₹{ev['limit']:,.0f}"
+    lines = [f"🛑 DAILY STOP{' (delayed)' if late else ''} — Nifty"]
+    if ev.get("legs"):
+        hedge = " (+ hedge)" if ev.get("structure") != "STRANGLE" else ""
+        lines.append(f"Day loss reached the {limit} limit. Exit now:")
+        for l in ev["legs"]:
+            at = f" @ ~{_px(l['price'])}" if l.get("price") is not None else " at market"
+            lines.append(f"Buy back {_lots_word(l['lots'])} {l['strike']} {l['leg']}{at}{hedge}")
+    else:
+        lines.append(f"Day loss reached the {limit} limit.")
+    lines += [f"Day P&L: ≈{_rs(round(ev['day_pnl']))} · no more trades today", _when(ev), HASHTAGS]
+    return _fit("\n".join(lines))
+
+
 def hourly_text(ev: dict, booked: int, open_rs: Optional[int]) -> str:
     """booked / open_rs are model-size rupees, already rounded."""
     lines = [f"⏱ {_ts(ev):%H:%M} IST — Nifty algo"]
@@ -308,7 +324,8 @@ def hourly_text(ev: dict, booked: int, open_rs: Optional[int]) -> str:
     return _fit("\n".join(lines))
 
 
-def close_text(ev: dict, trades: list, day_total: int, month_total: int, month_days: int) -> str:
+def close_text(ev: dict, trades: list, day_total: int, month_total: int, month_days: int,
+               stopped: bool = False) -> str:
     d = _ts(ev).date()
     lines = [f"🏁 Day closed — {_day_label(d)}"]
     if not trades and not ev.get("trades_closed_today"):
@@ -320,8 +337,10 @@ def close_text(ev: dict, trades: list, day_total: int, month_total: int, month_d
             lines.append(f"Trades: {len(trades)} · ✅ {won} · ❌ {len(trades) - won}")
             if len(trades) > 1:
                 lines.append(f"Best {_rs(max(trades))} · Worst {_rs(min(trades))}")
-    if ev.get("position_open"):
+    if ev.get("position_open") and not stopped:
         lines.append("⚠️ A position is still open")
+    if stopped:
+        lines.append("🛑 Daily stop hit: no trades after it")
     lines.append(f"{d:%b} so far: {_rs(month_total)} ({month_days} day{'s' if month_days != 1 else ''})")
     lines.append(HASHTAGS)
     return _fit("\n".join(lines))
@@ -513,6 +532,8 @@ def _model_day(ev: dict, cur: dict) -> tuple[int, Optional[int]]:
     if not pos or "sizes" not in pos:
         return booked, None
     booked += round(F.realised(pos, "standard"))
+    if F.is_stopped(pos, "standard"):
+        return booked, 0
     ov = F.open_value(pos, "standard", ev.get("unrealised"))
     return booked, (round(ov) if ov is not None else None)
 
@@ -531,6 +552,10 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
 
     if t == "ENTRY":
         book[pid or "?"] = {**F.new_position(ev), "announced": False}
+        if today_event and "standard" in (ev.get("stopped_plans") or []):
+            day["stopped"] = True
+        if F.is_stopped(book[pid or "?"], "standard"):
+            return                                            # the daily stop fired: the plan sits this one out
         # room for this entry AND its later exit, on top of the reserve
         if today_event and _room(cur, extra_reserved=1):
             sent = _send(entry_text(ev, age > LATE_AFTER), cur, creds, live, poster, tag)
@@ -541,6 +566,26 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
                 day["trade_posts"] = day.get("trade_posts", 0) + 1
         elif today_event:
             logger.warning(f"{tag}: not announced — daily cap would not leave room for its exit and the day close")
+        return
+
+    if t == "PLAN_STOP":
+        if ev.get("plan") != "standard":
+            return                                            # X shows the 3/2/1 plan only
+        pos = book.get(pid) if pid else None
+        if ev.get("legs"):
+            if not pos or "sizes" not in pos:
+                return                                        # never saw it open: nothing to close
+            F.stop_plan(pos, "standard", ev.get("slice_rs") or 0)
+        if not today_event:
+            return
+        day["stopped"] = True
+        announced = bool(ev.get("legs") and pos.get("announced"))
+        if announced:
+            pos["announced"] = False                          # this is its exit: nothing more to post for it
+        if announced or (not ev.get("legs") and _room(cur)):
+            if _send(stop_text(ev, age > LATE_AFTER), cur, creds, live, poster, tag,
+                     quote_id=pos.get("post_id") if announced else None):
+                day["last_trade_post"] = ts.isoformat()
         return
 
     if t == "ADD":
@@ -574,7 +619,7 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
         else:                                                # a position this poster never saw open
             lots = MODEL_LOTS["MODERATE"]
             result_rs = round(ev["points"] * F.LOT_SIZE * lots) if ev.get("points") is not None else None
-        if today_event and result_rs is not None:
+        if today_event and result_rs is not None and not (pos and "sizes" in pos and F.is_skipped(pos, "standard")):
             day["trades"].append(result_rs)
         announced = bool(pos and pos.get("announced"))
         book.pop(pid, None)
@@ -609,14 +654,15 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
                 logger.info(f"{tag}: trade day — no text close, the day card is the summary")
                 return
             try:
-                _send(close_text(ev, day["trades"], day_total, sum(month_days), len(month_days)),
+                _send(close_text(ev, day["trades"], day_total, sum(month_days), len(month_days),
+                                 bool(day.get("stopped"))),
                       cur, creds, live, poster, tag)
             except _Retry:
                 day["closed"] = False                         # retry later, history entry is idempotent
                 raise
             return
         # hourly
-        if not POST_HOURLY or age > SNAPSHOT_MAX_AGE:
+        if not POST_HOURLY or age > SNAPSHOT_MAX_AGE or day.get("stopped"):
             return
         if not ev.get("position_open") and not ev.get("trades_closed_today"):
             return                                            # nothing traded yet: the 9:15 post said 10:00

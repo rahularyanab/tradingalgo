@@ -20,6 +20,9 @@ Event schema (v1) — one JSON object per line:
            reason, pnl (₹, owner's, net of hedge), points (₹ per share = per unit of premium),
            pnl_per_start_lot (pnl ÷ starting lots of the position)
   SCAN:    action, strength, score, spot, pcr, resistance, support, call_wall, put_wall (observe-only scans)
+  PLAN_STOP: plan ("standard" | "small"), limit, day_pnl (₹, the plan's day after it), slice_rs (₹ booked by this exit),
+           legs[{leg, strike, symbol, lots, price}] (empty if the plan was already flat). The bot's own position is
+           untouched. Later ENTRY events that day list the plan in stopped_plans: it does not take them.
   PNL_SNAPSHOT: label, day_realised, unrealised (None if no fresh mark), day_total, mark_age_sec,
            day_per_start_lot, open_per_start_lot, trades_closed_today, position_open, lots_open, spot
 
@@ -39,7 +42,8 @@ from pathlib import Path
 from typing import Optional
 
 import paths as _paths
-from config import INDEX, NIFTY_LOT_SIZE
+from config import INDEX, NIFTY_LOT_SIZE, PLAN_DAILY_STOP
+from publish import follow as F
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +84,7 @@ def _r(x, nd=2):
 
 def _blank_state(date: str) -> dict:
     return {"date": date, "seq": 0, "position": None,
-            "day": {"realised": 0.0, "per_start_lot": 0.0, "trades_closed": 0}}
+            "day": {"realised": 0.0, "per_start_lot": 0.0, "trades_closed": 0, "plans": {}}}
 
 
 def _load_state() -> dict:
@@ -117,6 +121,22 @@ def _append(st: dict, event: dict) -> dict:
         f.flush()
         os.fsync(f.fileno())
     return full
+
+
+def _plan(st: dict, name: str) -> dict:
+    """A public plan's own day: ₹ booked at its size, and whether its daily stop has fired."""
+    return st["day"].setdefault("plans", {}).setdefault(name, {"booked": 0.0, "closed": 0, "stopped": False})
+
+
+def _plan_stop_event(st: dict, plan: str, pos_id, structure, legs: list, slice_rs: float, spot,
+                     open_book: Optional[dict] = None) -> dict:
+    day = _plan(st, plan)
+    # summed the way the day close sums it (whole ₹ per trade), so the two posts agree to the rupee
+    day_pnl = day["closed"] + (round(F.realised(open_book, plan)) if open_book else 0)
+    return _append(st, {
+        "type": "PLAN_STOP", "position_id": pos_id, "structure": structure, "plan": plan,
+        "limit": PLAN_DAILY_STOP[plan], "day_pnl": day_pnl, "slice_rs": _r(slice_rs), "legs": legs, "spot": _r(spot),
+    })
 
 
 def _guard(fn):
@@ -186,7 +206,11 @@ def trade_entry(trade, spot: float, strangle: Optional[dict] = None, strength: O
         event["replaced_position_id"] = st["position"]["id"]
     st["position"] = {"id": pos_id, "structure": trade.action, "entry_lots": lots,
                       "open": {l["leg"]: lots for l in legs}}
+    stopped = [p for p in PLAN_DAILY_STOP if _plan(st, p)["stopped"]]
+    if stopped:
+        event["stopped_plans"] = stopped
     out = _append(st, event)
+    st["position"]["book"] = F.new_position(out)         # the public plans' ledger, for their daily stops
     _save_state(st)
     return out
 
@@ -207,6 +231,8 @@ def trade_add(trade, lots_added_shares: int, legs_added: list) -> Optional[dict]
         "lots_added": added, "lots_open": _lots(trade.lots), "blended_entry": _r(trade.entry_premium),
     }
     out = _append(st, event)
+    if pos and pos.get("book"):
+        F.step(pos["book"], out)
     _save_state(st)
     return out
 
@@ -256,6 +282,19 @@ def trade_exit(trade, exit_price, pnl: float, reason: str, spot: float) -> Optio
         day["trades_closed"] += 1
         st["position"] = None
     out = _append(st, event)
+    book = (pos or {}).get("book")
+    if book:
+        res = F.step(book, out)
+        for plan, limit in PLAN_DAILY_STOP.items():
+            mine = _plan(st, plan)
+            mine["booked"] += res[plan]["slice_rs"]
+            if position_closed:
+                mine["closed"] += round(F.realised(book, plan))
+            # flat at this plan's size and at its limit (the owner's own exit got there first): done for the day
+            if not mine["stopped"] and mine["booked"] <= -limit and F.open_lots(book, plan) == 0:
+                mine["stopped"] = True
+                _plan_stop_event(st, plan, book.get("id"), event["structure"], [], 0.0, spot,
+                                 None if position_closed else book)
     _save_state(st)
     return out
 
@@ -278,12 +317,42 @@ def scan_result(final, spot: float) -> Optional[dict]:
     return out
 
 
-def mark(unrealised: Optional[float], spot: Optional[float] = None) -> None:
-    """Remember the latest unrealised P&L the bot computed. Memory only, cheap, called every scan."""
+def mark(unrealised: Optional[float], spot: Optional[float] = None, prices: Optional[dict] = None) -> None:
+    """The latest unrealised P&L the bot computed (every scan, and every minute while a trade is open). Kept for the
+    next snapshot, and checked against each public plan's daily stop. prices = {leg: current LTP}."""
     global _mark
     if not ENABLED or unrealised is None:
         return
     _mark = {"unrealised": float(unrealised), "spot": spot, "at": _now()}
+    _check_plan_stops(float(unrealised), spot, prices or {})
+
+
+@_guard
+def _check_plan_stops(unrealised: float, spot, prices: dict) -> None:
+    st = _load_state()
+    pos = st.get("position")
+    book = (pos or {}).get("book")
+    if not book:
+        return
+    fired = False
+    for plan, limit in PLAN_DAILY_STOP.items():
+        mine = _plan(st, plan)
+        if mine["stopped"]:
+            continue
+        open_rs = F.open_value(book, plan, unrealised)
+        if open_rs is None or mine["booked"] + open_rs > -limit:
+            continue
+        legs = [{"leg": leg, "strike": book["legs"][leg]["strike"], "symbol": book["legs"][leg].get("symbol"),
+                 "lots": n, "price": _r(prices.get(leg))}
+                for leg, n in F.size_state(book, plan)["open"].items() if n]
+        F.stop_plan(book, plan, open_rs)
+        mine["booked"] += open_rs
+        mine["stopped"] = True
+        _plan_stop_event(st, plan, book.get("id"), pos["structure"], legs, open_rs, spot, book)
+        logger.warning(f"signal_feed: {plan} plan hit its daily stop (day ₹{mine['booked']:,.0f}) — told to exit")
+        fired = True
+    if fired:
+        _save_state(st)
 
 
 @_guard

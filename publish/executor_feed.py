@@ -69,8 +69,7 @@ def build(ev: dict, st: dict) -> Optional[dict]:
         positions[pid or "?"] = pos
         plans = {}
         for name in F.PLANS:
-            n = F.size_state(pos, name)["n"]
-            deltas = {leg: n for leg in pos["legs"]}
+            deltas = {leg: n for leg, n in F.size_state(pos, name)["open"].items() if n}   # none if it sits this one out
             plans[name] = {"orders": _orders(pos, deltas, {l["leg"]: l.get("price") for l in ev["legs"]}),
                            "open_after": dict(F.size_state(pos, name)["open"])}
         kind, reason = "OPEN", "ENTRY"
@@ -90,6 +89,15 @@ def build(ev: dict, st: dict) -> Optional[dict]:
         kind, reason = ("CLOSE" if closed else "ADJUST"), (ev.get("reason") or t)
         if closed:
             positions.pop(pid, None)
+    elif t == "PLAN_STOP":
+        pos = positions.get(pid or "")
+        if pos is None or not ev.get("legs"):
+            return None
+        deltas = F.stop_plan(pos, ev["plan"], ev.get("slice_rs") or 0)
+        prices = {l["leg"]: l.get("price") for l in ev["legs"]}
+        plans = {name: {"orders": _orders(pos, deltas if name == ev["plan"] else {}, prices),
+                        "open_after": dict(F.size_state(pos, name)["open"])} for name in F.PLANS}
+        kind, reason = "ADJUST", "DAILY_STOP"             # ADJUST: CLOSE would flatten the other plan too
     else:
         return None
     st["iseq"] = int(st.get("iseq", 0)) + 1

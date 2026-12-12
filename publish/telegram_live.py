@@ -207,6 +207,12 @@ def _day(st: dict, now: datetime) -> dict:
     return st["day"]
 
 
+def _mark_stopped(day: dict, plan: str) -> None:
+    stopped = day.setdefault("stopped", [])
+    if plan not in stopped:
+        stopped.append(plan)
+
+
 def load_subs() -> dict:
     with _lock:
         return _load(SUBS, {})
@@ -311,6 +317,23 @@ def exit_msg(ev: dict, pos: dict, plan_name: str, deltas: dict, slice_rs: Option
     return "\n".join(lines)
 
 
+def stop_msg(ev: dict) -> str:
+    """The plan's own daily stop fired (PLAN_STOP): exit what is open and take nothing more today."""
+    limit = f"₹{ev['limit']:,.0f}"
+    lines = ["🛑 <b>DAILY STOP</b> — Nifty"]
+    if ev.get("legs"):
+        hedge = " — and sell the same lots of the hedge" if ev.get("structure") != "STRANGLE" else ""
+        lines.append(f"The day's loss reached this plan's {limit} limit. <b>Exit now:</b>")
+        for l in ev["legs"]:
+            at = f" @ ~{X._px(l['price'])}" if l.get("price") is not None else " at market"
+            lines.append(f"Buy back <b>{_lots(l['lots'])}</b> {l['strike']} {l['leg']}{at}{hedge}")
+    else:
+        lines.append(f"The day's loss reached this plan's {limit} limit.")
+    lines.append(f"Day P&L: <b>≈{X._rs(round(ev['day_pnl']))}</b> · no more trades today")
+    lines.append(f"⏰ {X._ts(ev):%H:%M} IST")
+    return "\n".join(lines)
+
+
 def scan_msg(ev: dict) -> str:
     text = X.scan_text(ev)
     return "\n".join(l for l in text.split("\n") if not l.startswith("#"))
@@ -343,14 +366,14 @@ def hourly_msg(ev: dict, st: dict) -> str:
         lines.append("Position open")
     else:
         lines.append(f"Day P&L: <b>{X._rs(booked)}</b> · flat")
-    n = len(st["day"]["trades"])
+    n = sum(1 for t in st["day"]["trades"] if "standard" not in t.get("skipped", []))
     lines.append(f"{n} trade{'s' if n != 1 else ''} closed today")
     return "\n".join(lines)
 
 
 def close_msg(ev: dict, st: dict, plan_name: str = "standard", personal: bool = False) -> str:
     d = X._ts(ev).date()
-    trades = [t["rs"][plan_name] for t in st["day"]["trades"]]
+    trades = [t["rs"][plan_name] for t in st["day"]["trades"] if plan_name not in t.get("skipped", [])]
     day_total = sum(trades)
     hist = st.get("history", {})
     month = d.strftime("%Y-%m")
@@ -366,6 +389,8 @@ def close_msg(ev: dict, st: dict, plan_name: str = "standard", personal: bool = 
         lines.append(f"Trades: {len(trades)} · ✅ {won} · ❌ {len(trades) - won}")
         if len(trades) > 1:
             lines.append(f"Best {X._rs(max(trades))} · Worst {X._rs(min(trades))}")
+    if plan_name in st["day"].get("stopped", []):
+        lines.append("🛑 The daily stop was hit: no trades after it.")
     lines.append(f"{d:%b} so far: {X._rs(month_total)} ({month_days} day{'s' if month_days != 1 else ''})")
     if not personal:
         lines.append("Plan: 3 lots strong · 2 moderate · 1/leg strangle (1 lot = 65 qty)")
@@ -501,8 +526,25 @@ class Publisher:
             positions[pid or "?"] = pos
             st["last_entry"] = pos
             if today:
-                self._channel(entry_msg(ev, pos, "standard"), tag, ev, trade=True)
-                self._dms(lambda plan: entry_msg(ev, pos, plan), tag, ev, trade=True)
+                for plan in ev.get("stopped_plans") or []:
+                    _mark_stopped(day, plan)
+                if not F.is_stopped(pos, "standard"):
+                    self._channel(entry_msg(ev, pos, "standard"), tag, ev, trade=True)
+                self._dms(lambda plan: "" if F.is_stopped(pos, plan) else entry_msg(ev, pos, plan), tag, ev, trade=True)
+            return
+
+        if t == "PLAN_STOP":
+            plan = ev["plan"]
+            pos = positions.get(pid or "")
+            if ev.get("legs"):
+                if pos is None:
+                    return                                   # never saw it open: nothing to close
+                F.stop_plan(pos, plan, ev.get("slice_rs") or 0)
+            if today:
+                _mark_stopped(day, plan)
+                if plan == "standard":
+                    self._channel(stop_msg(ev), tag, ev, trade=True)
+                self._dms(lambda p: stop_msg(ev) if p == plan else "", tag, ev, trade=True)
             return
 
         if t in ("ADD", "EXIT"):
@@ -513,12 +555,15 @@ class Publisher:
             deltas = {plan: r["deltas"] for plan, r in res.items()}
             if t == "ADD":
                 if today:
-                    self._channel(add_msg(ev, pos, "standard", deltas["standard"]), tag, ev, trade=True)
-                    self._dms(lambda plan: add_msg(ev, pos, plan, deltas[plan]), tag, ev, trade=True)
+                    if not F.is_stopped(pos, "standard"):
+                        self._channel(add_msg(ev, pos, "standard", deltas["standard"]), tag, ev, trade=True)
+                    self._dms(lambda plan: "" if F.is_stopped(pos, plan) else add_msg(ev, pos, plan, deltas[plan]),
+                              tag, ev, trade=True)
                 return
             closed = bool(ev.get("position_closed"))
             rec = {"rs": {plan: round(F.realised(pos, plan)) for plan in F.PLANS},
-                   "grade": pos.get("grade"), "structure": pos.get("structure")}
+                   "grade": pos.get("grade"), "structure": pos.get("structure"),
+                   "skipped": [plan for plan in F.PLANS if F.is_skipped(pos, plan)]}
             if closed:
                 if today:
                     day["trades"].append(rec)
@@ -526,10 +571,13 @@ class Publisher:
                 positions.pop(pid, None)
 
             def build(plan):
+                if F.is_stopped(pos, plan):
+                    return ""                                # out already (or never in): nothing to tell
                 return exit_msg(ev, pos, plan, deltas[plan], round(res[plan]["slice_rs"]),
                                 rec["rs"][plan] if closed else None)
             if today:
-                self._channel(build("standard"), tag, ev, trade=True)
+                if build("standard"):
+                    self._channel(build("standard"), tag, ev, trade=True)
                 self._dms(build, tag, ev, trade=True)
             return
 
@@ -554,7 +602,7 @@ class Publisher:
                 return
             if (now - ts).total_seconds() > SNAPSHOT_MAX_AGE:
                 return
-            if ev.get("position_open") or day["trades"]:
+            if "standard" not in day.get("stopped", []) and (ev.get("position_open") or day["trades"]):
                 self._channel(hourly_msg(ev, st), tag, ev)
 
     def run_once(self, now: Optional[datetime] = None) -> None:

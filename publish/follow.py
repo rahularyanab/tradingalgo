@@ -70,6 +70,7 @@ def new_position(ev: dict) -> dict:
         "legs": {l["leg"]: {"strike": l["strike"], "symbol": l.get("symbol"), "price": l.get("price")} for l in ev["legs"]},
         "hedge": ev.get("hedge"), "sl_spot": ev.get("sl_spot"), "sl_spot_put": ev.get("sl_spot_put"),
         "expiry": ev.get("expiry"), "opened": ev.get("ts"), "lot_size": ev.get("lot_size") or LOT_SIZE,
+        "stopped_plans": ev.get("stopped_plans") or [],
         "sizes": {},
     }
     for name in PLANS:
@@ -80,8 +81,32 @@ def new_position(ev: dict) -> dict:
 def size_state(pos: dict, plan_name: str) -> dict:
     if plan_name not in pos["sizes"]:
         n = lots_for(PLANS[plan_name], pos["grade"], pos["structure"], pos.get("min_size", False))
-        pos["sizes"][plan_name] = {"n": n, "open": {leg: n for leg in pos["owner_open"]}, "rs": 0.0, "exact": True}
+        out = plan_name in pos.get("stopped_plans", [])      # its daily stop fired before this trade: it sits it out
+        pos["sizes"][plan_name] = {"n": n, "open": {leg: 0 if out else n for leg in pos["owner_open"]},
+                                   "rs": 0.0, "exact": True, "stopped": out, "skipped": out}
     return pos["sizes"][plan_name]
+
+
+def is_stopped(pos: dict, plan_name: str) -> bool:
+    """True once the plan's daily stop has taken it out of this trade (or kept it out)."""
+    return bool(size_state(pos, plan_name).get("stopped"))
+
+
+def is_skipped(pos: dict, plan_name: str) -> bool:
+    """True when the plan never entered this trade."""
+    return bool(size_state(pos, plan_name).get("skipped"))
+
+
+def stop_plan(pos: dict, plan_name: str, slice_rs: float) -> dict:
+    """The daily stop: close the plan's open lots, booking slice_rs. Returns {leg: -lots}. The owner stays in the
+    trade; nothing he does afterwards moves this plan."""
+    st = size_state(pos, plan_name)
+    deltas = {leg: -n for leg, n in st["open"].items() if n}
+    for leg in deltas:
+        st["open"][leg] = 0
+    st["rs"] += slice_rs
+    st["stopped"], st["exact"] = True, False
+    return deltas
 
 
 def apply_owner(pos: dict, ev: dict) -> None:
@@ -105,6 +130,9 @@ def step(pos: dict, ev: dict) -> dict:
     out = {}
     for name in PLANS:
         st = size_state(pos, name)
+        if st.get("stopped"):
+            out[name] = {"deltas": {}, "slice_rs": 0.0}
+            continue
         deltas = {}
         for leg, owner_open in pos["owner_open"].items():
             want = target(st["n"], owner_open, pos["start"])
