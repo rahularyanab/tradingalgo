@@ -362,8 +362,8 @@ print("default plan")
 FULL = (xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS)
 xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS = LEAN
 xp.POST_ADDS, xp.POST_PARTIALS = ALL_TRADES
-check("defaults: cap 9 (+ card = 10), no greeting / scan / hourly, close only on no-trade days",
-      LEAN == (9, False, False, False, False), LEAN)
+check("defaults: cap 12 (+ card = 13), no greeting / scan / hourly, close only on no-trade days",
+      LEAN == (12, False, False, False, False), LEAN)
 check("defaults: adds and partial bookings are posted", ALL_TRADES == (True, True), ALL_TRADES)
 xp.QUOTE_FROM, xp.QUOTE_UNTIL = QUOTE_WINDOW
 reset("lean")
@@ -384,12 +384,21 @@ at(2026, 12, 14, 13, 0); feed.trade_exit(t2, 60.0, 9000.0, "TARGET", 24200); tic
 check("two trades: quote + 2 entries + 2 exits = 5", len(SENT) == 5
       and [("NEW" in x) for _, x in SENT[1:]] == [True, False, True, False], [s[1][:20] for s in SENT])
 at(2026, 12, 14, 14, 0); t3 = directional(); feed.trade_entry(t3, 24300, strength="MODERATE"); tick()
-check("a third trade is announced too (cap 9)", len(SENT) == 6 and "NEW TRADE" in SENT[5][1])
+check("a third trade is announced too (cap 12)", len(SENT) == 6 and "NEW TRADE" in SENT[5][1])
 at(2026, 12, 14, 14, 30); feed.trade_exit(t3, 60.0, 20700.0, "TARGET", 24200); tick()
 at(2026, 12, 14, 15, 35); feed.pnl_snapshot(20700.0, None, label="CLOSE"); tick()
 check("trade day: no text close (the day card is the summary)", len(SENT) == 7 and not any("Day closed" in x for x in texts()))
 cur = json.loads(xp.CURSOR.read_text())
 check("…but the day is still recorded for the month total", "2026-12-14" in cur.get("history", {}), cur.get("history"))
+reset("lean_busy")
+at(2026, 12, 15, 9, 5); tick()
+for k, (hh, ex) in enumerate([(10, 10), (11, 11), (12, 12), (13, 13)]):
+    at(2026, 12, 15, hh, 0); tb = directional(); feed.trade_entry(tb, 24300, strength="MODERATE"); tick()
+    at(2026, 12, 15, ex, 30); feed.trade_exit(tb, 60.0, 9000.0, "TARGET", 24200); tick()
+at(2026, 12, 15, 14, 0); tb = directional(); feed.trade_entry(tb, 24300, strength="MODERATE"); tick()
+check("busy day (2026-12-15): the 5th trade is still announced", len(SENT) == 10 and "NEW TRADE" in SENT[9][1], len(SENT))
+at(2026, 12, 15, 15, 15); feed.trade_exit(tb, 60.0, 9000.0, "PROFIT_LOCK", 24200); tick()
+check("…and its exit too (11 text posts, under the cap)", len(SENT) == 11 and "NEW TRADE" not in SENT[10][1], len(SENT))
 reset("lean_quiet")
 at(2026, 12, 15, 9, 5); tick()
 at(2026, 12, 15, 9, 15); scan("NO_SIGNAL", 0); tick()
@@ -439,7 +448,7 @@ for i, hh in enumerate((10, 11, 12, 13, 14)):
     at(2026, 12, 18, hh, 50); t.lots = 4 * LOT; feed.trade_exit(t, 60.0, 5200.0, "TARGET", 24200); tick()
 at(2026, 12, 18, 15, 35); feed.pnl_snapshot(0.0, None, label="CLOSE"); tick()
 ts_ = texts()
-check("busy day: never more than 9 text posts", len(SENT) <= 9, len(SENT))
+check("busy day: never more than 12 text posts", len(SENT) <= 12, len(SENT))
 check("busy day: every announced entry still has its exit",
       sum("NEW TRADE" in x for x in ts_) == sum("TRADE CLOSED" in x for x in ts_) >= 3,
       (sum("NEW TRADE" in x for x in ts_), sum("TRADE CLOSED" in x for x in ts_)))

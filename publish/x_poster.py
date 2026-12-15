@@ -5,14 +5,14 @@ Runs as its OWN process (systemd: signal-publisher.service), never inside the tr
     venv/bin/python -m publish.x_poster
 
 Daily plan (market days only — weekdays not listed in publish/nse_holidays.txt). Since 2026-11-30
-(Rahul: every trade on X, up to 10 posts a day), at most DAILY_CAP text posts + the day card:
+(Rahul: every trade on X; cap raised to 12 on 2026-12-15), at most DAILY_CAP text posts + the day card:
     09:05        one trading-wisdom line, rotating through publish/quotes.py
     (trade and close posts go out DELAY_MIN = 5 minutes after the event — live is for subscribers)
     ~10:00 on    a post when a position OPENS, for every ADD and partial booking, and when it fully
                  CLOSES (with its result) — adds/partials only while the cap keeps room for exits
     15:35        day closed — ONLY on a day with no trade posted; on a trade day the 15:47 day card
                  (publish/day_card.py, its own post outside the cap) is the summary, with month so far
-Typical trade day: quote + open + booking + close + card = 5; at most 9 + card = 10.
+Typical trade day: quote + open + booking + close + card = 5; at most 12 + card = 13.
 Quote chains (Rahul, 2026-12-12): a trade's CLOSE post quotes its OPEN post; separately, each day
 card (publish/day_card.py) quotes the PREVIOUS day card, so the daily P&L posts form one track-record
 chain. If X refuses a quote, the post goes out as a reply to that post instead, then on its own.
@@ -74,7 +74,7 @@ HOLIDAYS_FILE: Path = Path(__file__).with_name("nse_holidays.txt")
 ENV_FILE = Path(os.environ.get("X_ENV_FILE", str(_paths.ROOT / "x.env")))
 HANDLE = os.environ.get("X_HANDLE", "@ThetaDeskIN")
 
-DAILY_CAP = 9              # text posts; + the day card = 10 a day at most (Rahul, 2026-11-30: every trade, ≤10/day)
+DAILY_CAP = 12             # text posts; + the day card = 13 a day at most (Rahul, 2026-11-30 every trade, ≤10/day; raised to 12 on 2026-12-15 — a busy day hit 9 and the 14:00 trade went unannounced)
 POST_ADDS = True           # a post for every pyramid add (when the model size changes)
 POST_PARTIALS = True       # a post for every partial booking / strangle leg closed (when the model size changes)
 POST_GREETING = False      # 09:00 "follow us" post
