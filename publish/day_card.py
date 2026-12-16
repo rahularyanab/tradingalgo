@@ -5,7 +5,7 @@ End-of-day report card: one image after the close, on X and the Telegram channel
     python -m publish.day_card preview [YYYY-MM-DD]   write the PNG to /tmp and print the numbers (posts nothing)
     python -m publish.day_card post                   post today's card (systemd timer, Mon–Fri 15:47 IST)
 
-On the card: day P&L · lots · entry/exit price per trade · margin utilised (the most Zerodha margin the plan's
+On the card: day P&L · month so far · lots · entry/exit price per trade · margin utilised (the most Zerodha margin the plan's
 positions needed at any time today) and its share of ₹5 lakh · margin available · return on margin and on
 capital · MTM at close plus the day's low/high from the hourly marks · margin still blocked at close.
 Nothing posts on a day without a trade, or twice on the same day.
@@ -185,6 +185,11 @@ def render(d: dict, day: date) -> bytes:
     g.text((48 + 200, 38), f"Day report · {day:%a %-d %b %Y}", font=_font(22), fill=MUTED)
     g.text((48, 78), _rs(d["pnl"]), font=_font(72, True), fill=pnl_col)
     g.text((52, 166), "Day P&L · Rule-based 3/2/1 plan; my own lot size may differ · before charges", font=_font(20), fill=MUTED)
+    m = month_so_far(day)                                    # top right, beside the day's figure
+    if m:
+        for y, txt, font, col in ((44, f"{day:%b} so far · {m[1]} day{'s' if m[1] != 1 else ''}", _font(20), MUTED),
+                                  (80, _rs(m[0]), _font(48, True), GREEN if m[0] >= 0 else RED)):
+            g.text((W - 48 - g.textlength(txt, font=font), y), txt, font=font, fill=col)
 
     tiles = [("Return on margin", _pct(d["ret_margin"])), ("Return on capital", _pct(d["ret_capital"])),
              ("Margin utilised", _inr(d["margin_peak"]) + (f"  ({d['margin_peak'] / d['capital']:.0%})" if d["margin_peak"] else "")),
