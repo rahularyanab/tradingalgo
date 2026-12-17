@@ -38,6 +38,12 @@ Safe by default:
     the posts in whole lots. Every ₹ figure is rounded to whole rupees before it is added up, so a
     day = the sum of its trade posts and a month = the sum of its days.
 
+MANUAL MODE (X_MODE=manual in x.env, since 2026-12-17): nothing is sent to the X API. Each post the plan
+would make goes to the owner's Telegram draft bot instead, as plain text with a "Post on X" button that opens
+X with the text filled in; Rahul reads it and presses Post himself (the day card arrives as a photo he attaches).
+The draft bot's token and chat come from X_DRAFT_ENV (default /opt/market-news/tg.env). No daily cap in this
+mode — he chooses what to post.
+
 Credentials come from X_ENV_FILE (default /opt/trading-algo/x.env, chmod 600), never from the
 trading bot's .env:
     X_API_KEY, X_API_SECRET, X_ACCESS_TOKEN, X_ACCESS_SECRET, X_LIVE=0|1
@@ -74,7 +80,13 @@ HOLIDAYS_FILE: Path = Path(__file__).with_name("nse_holidays.txt")
 ENV_FILE = Path(os.environ.get("X_ENV_FILE", str(_paths.ROOT / "x.env")))
 HANDLE = os.environ.get("X_HANDLE", "@ThetaDeskIN")
 
-DAILY_CAP = 12             # text posts; + the day card = 13 a day at most (Rahul, 2026-11-30 every trade, ≤10/day; raised to 12 on 2026-12-15 — a busy day hit 9 and the 14:00 trade went unannounced)
+# LEAN PLAN (2026-12-17): X marked the account as spam / platform manipulation (ten templated posts a day, the same
+# four hashtags on all of them). Fewer, plainer posts now; Telegram still carries every entry, add and exit.
+# The earlier plan (cap 12, an entry post + an exit post per trade, hashtags, a daily quote) is kept behind the flags.
+DAILY_CAP = 4              # text posts; + the day card = 5 a day at most
+POST_ENTRIES = False       # False: no post when a trade opens; ONE post when it closes (entry, exit and result in it)
+POST_QUOTE = False         # the 09:05 trading-wisdom line (same time, same shape every day)
+USE_HASHTAGS = False       # the shared hashtag line on every post
 POST_ADDS = True           # a post for every pyramid add (when the model size changes)
 POST_PARTIALS = True       # a post for every partial booking / strangle leg closed (when the model size changes)
 POST_GREETING = False      # 09:00 "follow us" post
@@ -92,7 +104,15 @@ QUIET_AFTER_TRADE = 30 * 60         # no hourly line within this long after a tr
 SNAPSHOT_MAX_AGE = 20 * 60          # skip an hourly P&L line older than this
 LATE_AFTER = 10 * 60                # trade posts older than this get "(delayed)"
 MAX_LEN = 280
+MANUAL = False                 # set by load_env() from X_MODE=manual
+MANUAL_CAP = 50                # drafts a day in manual mode (a safety stop only; he picks what to post)
+DRAFT_ENV = Path(os.environ.get("X_DRAFT_ENV", "/opt/market-news/tg.env"))
+INTENT_MAX = 1900              # Telegram URL buttons must stay under 2,048 characters
 HASHTAGS = "#Nifty #OptionSelling #AlgoTrading"
+
+
+def _tags() -> list:
+    return [HASHTAGS] if USE_HASHTAGS else []
 
 _REASONS = {
     "SL_HIT": "Stop-loss hit", "PROFIT_BOOK": "Profit booked", "SIGNAL_EXIT": "Signal reversed",
@@ -203,7 +223,7 @@ def scan_text(ev: dict) -> str:
         lines.append(f"Resistance {_num(ev.get('resistance'))} · Support {_num(ev.get('support'))}")
     if ev.get("pcr"):
         lines.append(f"PCR {ev['pcr']:.2f}")
-    lines += ["Signals are re-checked at 10:00 — trading starts 10:00 sharp ⏰", HASHTAGS]
+    lines += ["Signals are re-checked at 10:00 — trading starts 10:00 sharp ⏰", *_tags()]
     return _fit("\n".join(lines))
 
 
@@ -238,7 +258,7 @@ def entry_text(ev: dict, late: bool) -> str:
         lines.append(f"Hedge: bought {_lots_word(n)} {h['strike']} {legs[0]['leg']} @ {_px(h['price'])}")
     if ev.get("min_size"):
         lines.append(MIN_SIZE_NOTE)
-    lines += [_when(ev), HASHTAGS]
+    lines += [_when(ev), *_tags()]
     return _fit("\n".join(lines))
 
 
@@ -252,8 +272,75 @@ def exit_text(ev: dict, result_rs: Optional[int], lots: int, late: bool) -> str:
              _reason(ev["reason"]) + (f" · {_pts(ev['points'])}" if ev.get("points") is not None else "")]
     if result_rs is not None:
         lines.append(f"Trade result: {_rs(result_rs)} ({_lots_word(lots)}{' each leg' if ev.get('structure') == 'STRANGLE' else ''})")
-    lines += [_when(ev), HASHTAGS]
+    lines += [_when(ev), *_tags()]
     return _fit("\n".join(lines))
+
+
+def closed_variants(ev: dict, pos: dict, result_rs: int, lots: int, late: bool) -> list:
+    """Lean plan: the post for a trade, when it closes — what was sold, how it ended, the result at model
+    size. Three wordings of the SAME facts (strike, entry, exit, points, ₹, the 3/2/1 plan label, times):
+    in manual mode Rahul picks one (and edits it); the API mode posts the first. The wording follows how the
+    trade ended (target, profit lock, stop-loss, ...), so a post differs because the trade did."""
+    strangle = pos.get("structure") == "STRANGLE"
+    legs = pos["legs"]
+    if strangle:
+        n = " + ".join(f"{l['strike']} {leg}" for leg, l in legs.items())
+        ins = "Sold " + " and ".join(f"{leg} @ {_px(l['price'])}" for leg, l in legs.items())
+        sold = ins
+    else:
+        leg, l = next(iter(legs.items()))
+        n = f"{l['strike']} {leg}"
+        sold = _px(l["price"])
+        ins = f"Sold @ {sold}"
+    o = _px(ev.get("exit_price"))
+    out = f"last part out @ {o}" if pos.get("parts") else f"out @ {o}"
+    span = f"{pos['opened'][11:16]}–{_ts(ev):%H:%M}" if pos.get("opened") else f"{_ts(ev):%H:%M}"
+    pts_b = f" ({_pts(ev['points'])})" if ev.get("points") is not None else ""
+    pts_c = f", {_pts(ev['points'])}" if ev.get("points") is not None else ""
+    rs = _rs(result_rs)
+    lt = f"{_lots_word(lots)}{' each leg' if strangle else ''}"
+    res = f"{rs} on {lt}, 3/2/1 plan"
+    sl = _num(pos.get("sl_spot_put") if ev.get("leg") == "PE" and strangle else pos.get("sl_spot"))
+    reason = ev.get("reason")
+    why = _reason(reason)
+    if strangle:
+        v = [f"Strangle {n} is closed ({span}): {why.lower()}.\n{ins}; {out}{pts_b}.\nResult {res}.",
+             f"Strangle {n} closed — {why.lower()}. {ins}; {out}{pts_b}, {span}. {rs} on {lt} (3/2/1 plan).",
+             f"{n} strangle done ({span}): {why}. {ins}, {out}{pts_c}. Net {rs}, {lt} on the 3/2/1 plan."]
+    elif reason == "TARGET":
+        v = [f"Target reached on the Nifty {n} short ({span}).\n{ins}; {out}{pts_b}.\nResult {res}.",
+             f"Nifty {n} short hit its target. In at {sold}, out at {o}{pts_b}, {span}. {rs} on {lt} (3/2/1 plan).",
+             f"Target done on the {n} short: {sold} → {o}{pts_c}. {rs} on {lt} of the 3/2/1 plan. Open {span}."]
+    elif reason == "PROFIT_LOCK":
+        v = [f"The profit lock closed the Nifty {n} short ({span}).\n{ins}; {out}{pts_b}.\nResult {res}.",
+             f"Profit-lock exit on the Nifty {n} short. In {sold}, out {o}{pts_b}, {span}. {rs} on {lt} (3/2/1 plan).",
+             f"Nifty {n} short taken off by the profit lock: {sold} → {o}{pts_c}. {rs} on {lt} of the 3/2/1 plan ({span})."]
+    elif reason == "PROFIT_BOOK":
+        v = [f"Profit booked on the Nifty {n} short ({span}).\n{ins}; {out}{pts_b}.\nResult {res}.",
+             f"Profit-book exit on the Nifty {n} short — in {sold}, out {o}{pts_b}, {span}. {rs} on {lt} (3/2/1 plan).",
+             f"Nifty {n} short, profit-book exit: {sold} → {o}{pts_c}. {rs} on {lt} of the 3/2/1 plan ({span})."]
+    elif reason == "SL_HIT":
+        v = [f"Stop-loss hit on the Nifty {n} short ({span}): spot went through {sl}.\n{ins}; {out}{pts_b}.\nResult {res}.",
+             f"Stopped out of the Nifty {n} short ({span}) — spot crossed {sl}. In {sold}, out {o}{pts_b}. {rs} on {lt} (3/2/1 plan).",
+             f"Stop-loss on the {n} short: {sold} in, {o} out{pts_c}. Nifty went through {sl}. {rs} on {lt} of the 3/2/1 plan ({span})."]
+    elif reason == "SIGNAL_EXIT":
+        v = [f"The signal turned, so the Nifty {n} short came off ({span}).\n{ins}; {out}{pts_b}.\nResult {res}.",
+             f"Signal flipped; the Nifty {n} short was closed ({span}). In {sold}, out {o}{pts_b}. {rs} on {lt} (3/2/1 plan).",
+             f"Nifty {n} short closed when the signal turned: {sold} → {o}{pts_c}. {rs} on {lt} of the 3/2/1 plan ({span})."]
+    elif reason in ("EOD", "EOD_FLATTEN"):
+        v = [f"Flat before the close: the Nifty {n} short went out at the end-of-day exit ({span}).\n{ins}; {out}{pts_b}.\nResult {res}.",
+             f"End-of-day exit on the Nifty {n} short ({span}): in {sold}, out {o}{pts_b}. {rs} on {lt} (3/2/1 plan).",
+             f"Flat at the close: Nifty {n} short out at {o} after going in at {sold}{pts_c}. {rs} on {lt} of the 3/2/1 plan ({span})."]
+    else:
+        v = [f"Nifty {n} short closed ({span}) — {why.lower()}.\n{ins}; {out}{pts_b}.\nResult {res}.",
+             f"Nifty {n} short closed — {why.lower()}. In {sold}, out {o}{pts_b}, {span}. {rs} on {lt} (3/2/1 plan).",
+             f"{why}: the Nifty {n} short is closed, {sold} → {o}{pts_c}. {rs} on {lt} of the 3/2/1 plan ({span})."]
+    head = "(delayed) " if late else ""
+    return [_fit(head + x) for x in v]
+
+
+def closed_text(ev: dict, pos: dict, result_rs: int, lots: int, late: bool) -> str:
+    return closed_variants(ev, pos, result_rs, lots, late)[0]
 
 
 def _hedge_bit(pos: dict) -> str:
@@ -272,7 +359,7 @@ def add_text(ev: dict, pos: dict, deltas: dict, late: bool) -> str:
     lines.append("Now short " + " + ".join(f"{_lots_word(n)} {pos['legs'][leg]['strike']} {leg}"
                                            for leg, n in now_open.items() if n)
                  + (f" · avg {_px(ev['blended_entry'])}" if ev.get("blended_entry") else ""))
-    lines += [_when(ev), HASHTAGS]
+    lines += [_when(ev), *_tags()]
     return _fit("\n".join(lines))
 
 
@@ -289,7 +376,7 @@ def partial_text(ev: dict, pos: dict, deltas: dict, slice_rs: Optional[int], lat
     left = {leg: n for leg, n in F.size_state(pos, "standard")["open"].items() if n}
     if left:
         lines.append("Still open: " + " + ".join(f"{_lots_word(n)} {pos['legs'][leg]['strike']} {leg}" for leg, n in left.items()))
-    lines += [_when(ev), HASHTAGS]
+    lines += [_when(ev), *_tags()]
     return _fit("\n".join(lines))
 
 
@@ -305,7 +392,7 @@ def stop_text(ev: dict, late: bool) -> str:
             lines.append(f"Buy back {_lots_word(l['lots'])} {l['strike']} {l['leg']}{at}{hedge}")
     else:
         lines.append(f"Day loss reached the {limit} limit.")
-    lines += [f"Day P&L: ≈{_rs(round(ev['day_pnl']))} · no more trades today", _when(ev), HASHTAGS]
+    lines += [f"Day P&L: ≈{_rs(round(ev['day_pnl']))} · no more trades today", _when(ev), *_tags()]
     return _fit("\n".join(lines))
 
 
@@ -320,7 +407,7 @@ def hourly_text(ev: dict, booked: int, open_rs: Optional[int]) -> str:
             lines.append(f"Booked {_rs(booked)} · Open {_rs(open_rs)}")
     n = ev.get("trades_closed_today") or 0
     lines.append(f"{n} trade{'s' if n != 1 else ''} closed today" + (" · position open" if ev.get("position_open") else " · flat"))
-    lines.append(HASHTAGS)
+    lines.extend(_tags())
     return _fit("\n".join(lines))
 
 
@@ -342,7 +429,7 @@ def close_text(ev: dict, trades: list, day_total: int, month_total: int, month_d
     if stopped:
         lines.append("🛑 Daily stop hit: no trades after it")
     lines.append(f"{d:%b} so far: {_rs(month_total)} ({month_days} day{'s' if month_days != 1 else ''})")
-    lines.append(HASHTAGS)
+    lines.extend(_tags())
     return _fit("\n".join(lines))
 
 
@@ -412,6 +499,78 @@ def post_to_x(text: str, creds: dict, quote_id: Optional[str] = None) -> tuple[b
     return send_json({"text": text}, creds, quote_id)
 
 
+def draft_bot() -> tuple:
+    """(token, chat id) of the Telegram bot that receives the drafts; ("", "") if not configured."""
+    vals = {}
+    try:
+        for line in DRAFT_ENV.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                vals[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return vals.get("TELEGRAM_BOT_TOKEN", ""), vals.get("TELEGRAM_CHAT_ID", "")
+
+
+def intent_url(text: str) -> Optional[str]:
+    """x.com link that opens the composer with this text; None if too long for a Telegram button."""
+    url = "https://x.com/intent/post?" + urllib.parse.urlencode({"text": text}, quote_via=urllib.parse.quote)
+    return url if len(url) <= INTENT_MAX else None
+
+
+def _draft_call(method: str, data: dict, files: Optional[dict] = None, http=None) -> tuple[bool, bool, str]:
+    """One Telegram Bot API call → (ok, retryable, message_id or error). Never puts the token in a message."""
+    http = http or requests
+    token, chat = draft_bot()
+    if not token or not chat:
+        return False, False, "draft bot not configured"
+    try:
+        r = http.post(f"https://api.telegram.org/bot{token}/{method}", data={"chat_id": chat, **data},
+                      files=files, timeout=(5, 30))
+    except requests.RequestException as e:
+        return False, True, f"network: {type(e).__name__}"      # not str(e): it contains the URL, i.e. the token
+    try:
+        body = r.json()
+    except ValueError:
+        body = {}
+    if body.get("ok"):
+        return True, False, str(body["result"]["message_id"])
+    return False, r.status_code == 429 or r.status_code >= 500, f"HTTP {r.status_code}: {str(body.get('description'))[:120]}"
+
+
+def _draft_data(text: str, key: str) -> dict:
+    data = {key: text}
+    url = intent_url(text)
+    if url:
+        data["reply_markup"] = json.dumps({"inline_keyboard": [[{"text": "Post on X", "url": url}]]})
+    return data
+
+
+def send_draft(text: str, creds: dict = None, quote_id: Optional[str] = None, variants: Optional[list] = None,
+               http=None) -> tuple[bool, bool, str]:
+    """Manual mode's poster: the text, as it would be posted, to the draft bot with a Post-on-X button.
+    With variants (several wordings of the same facts): all are shown, one button each; he picks and edits."""
+    if variants and len(variants) > 1:
+        body = "Pick one — the button opens X with that text; edit there if you like.\n\n" + "\n\n".join(
+            f"Version {i}\n{v}" for i, v in enumerate(variants, 1))
+        data = {"text": body, "disable_web_page_preview": "true"}
+        row = [{"text": f"Post v{i}", "url": u} for i, v in enumerate(variants, 1) if (u := intent_url(v))]
+        if row:
+            data["reply_markup"] = json.dumps({"inline_keyboard": [row]})
+        return _draft_call("sendMessage", data, http=http)
+    return _draft_call("sendMessage", {**_draft_data(text, "text"), "disable_web_page_preview": "true"}, http=http)
+
+
+def send_draft_photo(png: bytes, text: str, http=None) -> str:
+    """The day card as a photo; its caption is the post text. Returns the message id; raises on failure."""
+    ok, _, detail = _draft_call("sendPhoto", _draft_data(text, "caption"),
+                                files={"photo": ("day.png", png, "image/png")}, http=http)
+    if not ok:
+        raise RuntimeError(f"draft bot sendPhoto {detail}")
+    return detail
+
+
 def load_env() -> tuple[dict, bool]:
     vals = {}
     if ENV_FILE.exists():
@@ -424,11 +583,17 @@ def load_env() -> tuple[dict, bool]:
     creds = {"api_key": get("X_API_KEY"), "api_secret": get("X_API_SECRET"),
              "access_token": get("X_ACCESS_TOKEN"), "access_secret": get("X_ACCESS_SECRET")}
     live = get("X_LIVE") == "1" and all(creds.values())
-    global DELAY_MIN
+    global MANUAL, DELAY_MIN
+    MANUAL = get("X_MODE") == "manual"
+    if MANUAL:
+        live = all(draft_bot())                           # drafts need the draft bot, not X keys
+    
     try:
         DELAY_MIN = max(0, int(get("X_DELAY_MIN") or 5))
     except ValueError:
         DELAY_MIN = 5
+    if MANUAL:
+        DELAY_MIN = 0                                     # he posts when he posts: no planned lag, no "(delayed)"
     return creds, live
 
 
@@ -483,27 +648,35 @@ def _close_wanted(day: dict) -> bool:
     return CLOSE_ALWAYS or not day.get("trade_posts")
 
 
+def _cap() -> int:
+    return MANUAL_CAP if MANUAL else DAILY_CAP
+
+
 def _room(cur: dict, extra_reserved: int = 0) -> bool:
     """Is there room for one more optional post while keeping the reserve (+extra) free?"""
-    return cur["day"]["posts"] + 1 + _reserve(cur) + extra_reserved <= DAILY_CAP
+    return cur["day"]["posts"] + 1 + _reserve(cur) + extra_reserved <= _cap()
 
 
 class _Retry(Exception):
     pass
 
 
-def _send(text: str, cur: dict, creds: dict, live: bool, poster, tag: str, quote_id: Optional[str] = None):
+def _send(text: str, cur: dict, creds: dict, live: bool, poster, tag: str, quote_id: Optional[str] = None,
+          variants: Optional[list] = None):
     """Post (or dry-run) one text, quoting quote_id if given. Returns the new post's id (live), a
     "dry-…" id (dry run) — both truthy — or False when permanently skipped.
     Raises _Retry for a temporary failure (nothing is counted or advanced)."""
-    if cur["day"]["posts"] >= DAILY_CAP:
-        logger.warning(f"{tag}: daily cap {DAILY_CAP} reached — not posted")
+    if cur["day"]["posts"] >= _cap():
+        logger.warning(f"{tag}: daily cap {_cap()} reached — not posted")
         return False
     post_id = f"dry-{tag.replace(' ', '-')}"
     if quote_id and not str(quote_id).isdigit():
         quote_id = None                                  # a dry-run id (mode switched mid-trade): nothing to quote
     if live:
-        ok, retryable, detail = poster(text, creds, quote_id) if quote_id else poster(text, creds)
+        if variants and MANUAL:                          # manual mode: three wordings to pick from
+            ok, retryable, detail = poster(text, creds, quote_id, variants=variants)
+        else:
+            ok, retryable, detail = poster(text, creds, quote_id) if quote_id else poster(text, creds)
         if not ok and retryable:
             logger.warning(f"{tag}: will retry — {detail}")
             raise _Retry()
@@ -556,6 +729,8 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
             day["stopped"] = True
         if F.is_stopped(book[pid or "?"], "standard"):
             return                                            # the daily stop fired: the plan sits this one out
+        if not POST_ENTRIES:
+            return                                            # lean plan: one post when the trade closes
         # room for this entry AND its later exit, on top of the reserve
         if today_event and _room(cur, extra_reserved=1):
             sent = _send(entry_text(ev, age > LATE_AFTER), cur, creds, live, poster, tag)
@@ -579,13 +754,14 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
         if not today_event:
             return
         day["stopped"] = True
-        announced = bool(ev.get("legs") and pos.get("announced"))
+        announced = bool(ev.get("legs") and (pos.get("announced") or not POST_ENTRIES))
         if announced:
             pos["announced"] = False                          # this is its exit: nothing more to post for it
         if announced or (not ev.get("legs") and _room(cur)):
             if _send(stop_text(ev, age > LATE_AFTER), cur, creds, live, poster, tag,
                      quote_id=pos.get("post_id") if announced else None):
                 day["last_trade_post"] = ts.isoformat()
+                day["trade_posts"] = day.get("trade_posts", 0) + 1
         return
 
     if t == "ADD":
@@ -604,6 +780,8 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
         pos = book.get(pid) if pid else None
         res = F.step(pos, ev)["standard"] if pos and "sizes" in pos else None    # whole-lot ledger, same as Telegram
         if not ev.get("position_closed"):
+            if pos and res and res["deltas"]:
+                pos["parts"] = pos.get("parts", 0) + 1       # the closing post says "last part"
             # partial booking / one strangle leg: posted when the model size changes and the cap has room
             if (POST_PARTIALS and today_event and res and res["deltas"] and pos.get("announced")):
                 if _room(cur):
@@ -622,7 +800,15 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
         if today_event and result_rs is not None and not (pos and "sizes" in pos and F.is_skipped(pos, "standard")):
             day["trades"].append(result_rs)
         announced = bool(pos and pos.get("announced"))
+        lean_post = (not POST_ENTRIES and today_event and result_rs is not None and pos is not None and "sizes" in pos
+                     and not F.is_skipped(pos, "standard") and not F.is_stopped(pos, "standard"))
         book.pop(pid, None)
+        if lean_post:
+            variants = closed_variants(ev, pos, result_rs, lots, age > LATE_AFTER)
+            if _send(variants[0], cur, creds, live, poster, tag, variants=variants):
+                day["last_trade_post"] = ts.isoformat()
+                day["trade_posts"] = day.get("trade_posts", 0) + 1
+            return
         if today_event and announced:
             # this exit was reserved for: post it even when the cap is tight (only the hard cap stops it)
             sent = _send(exit_text(ev, result_rs, lots, age > LATE_AFTER), cur, creds, live, poster, tag,
@@ -678,8 +864,9 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
     # anything unknown: no post
 
 
-def run_once(creds: dict, live: bool, poster=post_to_x, now: Optional[datetime] = None) -> int:
+def run_once(creds: dict, live: bool, poster=None, now: Optional[datetime] = None) -> int:
     """One pass: the 9:00 greeting if due, then every new outbox event. Returns posts made."""
+    poster = poster or (send_draft if MANUAL else post_to_x)
     now = (now or now_ist()).astimezone(IST)
     holidays = load_holidays()
     events = _read_events()
@@ -697,7 +884,7 @@ def run_once(creds: dict, live: bool, poster=post_to_x, now: Optional[datetime] 
             _send(greeting_text(now.date()), cur, creds, live, poster, "greeting")
             day["greeted"] = True
             _write_cursor(cur)
-        if (not day.get("quoted") and is_market_day(now.date(), holidays)
+        if (POST_QUOTE and not day.get("quoted") and is_market_day(now.date(), holidays)
                 and QUOTE_FROM <= now.time() < QUOTE_UNTIL):
             idx = int(cur.get("quote_idx", 0))
             if _send(quote_text(idx, now.date()), cur, creds, live, poster, f"quote {idx}"):
@@ -728,7 +915,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s")
     _paths.ensure_dirs()
     creds, live = load_env()
-    logger.info(f"X poster starting — {'LIVE' if live else 'DRY RUN'}; cap {DAILY_CAP}/day; outbox {OUTBOX}")
+    logger.info(f"X poster starting — {('MANUAL DRAFTS' if MANUAL else 'LIVE') if live else 'DRY RUN'}; cap {_cap()}/day; outbox {OUTBOX}")
     backoff = POLL_SEC
     while True:
         try:

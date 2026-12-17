@@ -70,14 +70,14 @@ im = Image.open(io.BytesIO(png))
 check("renders a 1200×675 PNG", im.size == (1200, 675) and png[:4] == b"\x89PNG")
 cap = DC.caption(d, date(2026, 11, 26))
 check("caption: P&L, returns, hashtags, no links, fits X", "+₹11,612" in cap and "Return on margin +4.84%" in cap
-      and cap.endswith(DC.HASHTAGS) and "http" not in cap and X._weight(cap) <= 280, cap)
+      and "#" not in cap and "http" not in cap and X._weight(cap) <= 280, cap)
 X.CURSOR = TMP / "x_cursor.json"
 check("no X day history yet → caption has no month line", "so far" not in cap)
 X.CURSOR.write_text(json.dumps({"history": {"2026-10-30": 9999, "2026-11-24": 5000, "2026-11-25": -2388, "2026-11-26": 11612,
                                             "2026-11-27": 777}}))
 cap = DC.caption(d, date(2026, 11, 26))
 check("month so far from X's day history: this month, up to today", "Nov so far: +₹14,224 (3 days)" in cap
-      and cap.endswith(DC.HASHTAGS) and X._weight(cap) <= 280, cap)
+      and "#" not in cap and X._weight(cap) <= 280, cap)
 X.CURSOR.write_text(json.dumps({"history": {"2026-11-24": 5000}}))
 check("today not recorded yet → no month line", "so far" not in DC.caption(d, date(2026, 11, 26)))
 X.CURSOR.unlink()
@@ -104,6 +104,20 @@ DC.STATE.unlink()
 bad_tg = lambda png, text: (_ for _ in ()).throw(RuntimeError("Telegram is not live"))
 out = DC.run(date(2026, 11, 26), True, margin_of=lambda p, l: 1.0, x_post=xp, tg_post=bad_tg)
 check("a failing channel is reported, not fatal", "Telegram is not live" in out.get("tg_error", ""))
+
+X.DRAFT_ENV = TMP / "draft.env"; X.DRAFT_ENV.write_text("TELEGRAM_BOT_TOKEN=1:T\nTELEGRAM_CHAT_ID=9\n")
+X.ENV_FILE.write_text("X_MODE=manual\n")
+calls.clear(); DC.STATE.unlink()
+_real = X.send_draft_photo
+X.send_draft_photo = lambda png, text, http=None: calls.append(("draft", text)) or "55"
+out = DC.run(date(2026, 11, 26), True, margin_of=lambda p, l: 1.0, x_post=xp, tg_post=tp)
+check("manual mode: the card goes to the draft bot, never to the X API; the channel still gets it",
+      out.get("draft") == "55" and "x" not in out and out.get("tg") == 77 and [c[0] for c in calls] == ["draft", "tg"], (out, calls))
+DC.run(date(2026, 11, 26), True, margin_of=lambda p, l: 1.0, x_post=xp, tg_post=tp)
+check("manual mode: once a day", len(calls) == 2, calls)
+check("manual mode: the day's quote chain is not fed a Telegram message id", DC.prev_card_id(date(2026, 11, 27)) is None)
+X.send_draft_photo = _real
+X.ENV_FILE.write_text("X_LIVE=0\n"); X.load_env()
 
 
 class FakeHTTP:

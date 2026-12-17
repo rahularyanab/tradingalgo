@@ -26,7 +26,9 @@ CLOCK = [datetime(2026, 12, 11, 8, 0, tzinfo=IST)]
 feed._now = lambda: CLOCK[0]
 X.now_ist = lambda: CLOCK[0]
 X.DELAY_MIN = 0
+LEAN_DEFAULTS = (X.DAILY_CAP, X.POST_ENTRIES, X.USE_HASHTAGS, X.POST_QUOTE)    # what ships (2026-12-17)
 X.DAILY_CAP, X.POST_GREETING, X.POST_SCAN, X.POST_HOURLY, X.CLOSE_ALWAYS = 20, False, False, True, True
+X.POST_ENTRIES = X.USE_HASHTAGS = X.POST_QUOTE = True      # sections 1–8 test the earlier plan; [9] the lean one
 X.QUOTE_FROM = X.QUOTE_UNTIL = X.dtime(0, 0)
 X.HOLIDAYS_FILE = TMP / "holidays.txt"
 X.HOLIDAYS_FILE.write_text("2026-12-25\n")
@@ -288,6 +290,21 @@ check("the bot passes its leg prices: call → CE, put → PE, strangle → both
       main._mark_prices(call(1), 50.0, None, None) == {"CE": 50.0}
       and main._mark_prices(TradeState(**{**call(1).__dict__, "action": "PUT_SELL"}), 40.0, None, None) == {"PE": 40.0}
       and main._mark_prices(t_s, None, 3.0, 4.0) == {"CE": 3.0, "PE": 4.0})
+
+print("\n[9] lean plan (shipped 2026-12-17): the same Friday — no entry posts, one post per closed trade, the stop still posts")
+check("shipped defaults: cap 4, no entry posts, no hashtags, no daily quote", LEAN_DEFAULTS == (4, False, False, False), str(LEAN_DEFAULTS))
+X.DAILY_CAP, X.POST_ENTRIES, X.USE_HASHTAGS, X.POST_QUOTE = LEAN_DEFAULTS
+w = World("fri_lean"); t = friday(w)
+check("strangle closed + call entered: ONE post (the strangle's close), nothing for the 11:00 entry",
+      len(w.x) == 1 and w.x[0][1].startswith("Strangle 26000 CE + 25650 PE is closed") and "Result" in w.x[0][1], str(w.x))
+nx = len(w.x)
+mark_call(w, t, 116.0, 12, 22)
+posts = w.x_new(nx)
+check("the daily stop is posted although its entry never was; nothing to quote",
+      len(posts) == 1 and "DAILY STOP" in posts[0] and "Buy back 3 lots 25800 CE" in posts[0] and w.x[-1][2] is None, str(w.x[nx:]))
+w.at(12, 38); t.lots = LOT; feed.trade_exit(t, 172.15, -4830.0, "SL_HIT", 25821); w.tick()
+check("the bot's own exit after the plan's stop is not posted", len(w.x) == nx + 1, str(w.x[nx:]))
+check("no post carries a hashtag", not any("#" in m[1] for m in w.x), str([m[1][:30] for m in w.x]))
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)

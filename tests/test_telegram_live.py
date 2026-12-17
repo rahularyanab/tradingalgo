@@ -171,7 +171,7 @@ X.run_once({}, True, poster=lambda t, c: (xsent.append(t) or (True, False, "id")
 X.CURSOR.write_text(json.dumps({"seq": 0, "book": {}, "history": {}}))       # replay today's outbox into X
 CLOCK[0] = datetime(2026, 11, 27, 15, 40, tzinfo=IST)
 X.run_once({}, True, poster=lambda t, c: (xsent.append(t) or (True, False, "id")), now=CLOCK[0])
-check("X trade 2 result = channel's +₹12,424", any("Trade result: +₹12,424 (3 lots)" in t for t in xsent), xsent)
+check("X trade 2 result = channel's +₹12,424", any("Result +₹12,424 on 3 lots" in t for t in xsent), xsent)
 check("X day close = channel's +₹11,612", any("Day P&L: +₹11,612" in t for t in xsent), [t[:60] for t in xsent])
 
 # ── 4. the bot's buttons ──────────────────────────────────────────────────────

@@ -32,7 +32,6 @@ STATE: Path = _paths.LOGS_DIR / "day_card.json"
 OUTBOX: Path = _paths.SIGNAL_OUTBOX
 W, H = 1200, 675
 FONT_DIR = Path("/usr/share/fonts/truetype/dejavu")
-HASHTAGS = "#Nifty #OptionSelling #AlgoTrading #TradingJournal"
 
 
 # ── numbers ──────────────────────────────────────────────────────────────────
@@ -253,7 +252,7 @@ def caption(d: dict, day: date) -> str:
     return X._fit(f"📊 Day report — {day:%a %-d %b}\n"
                   f"P&L {_rs(d['pnl'])} on the 3/2/1 plan · {n} trade{'s' if n != 1 else ''}\n"
                   f"Return on margin {_pct(d['ret_margin'])} · on ₹5L capital {_pct(d['ret_capital'])}\n"
-                  f"{month}{HASHTAGS}")
+                  f"{month}".rstrip("\n"))
 
 
 # ── posting ──────────────────────────────────────────────────────────────────
@@ -317,7 +316,12 @@ def run(day: date, do_post: bool, margin_of=kite_margin, x_post=post_x, tg_post=
     done = st.get(day.isoformat(), {})
     png, text = render(d, day), caption(d, day)
     creds, live = X.load_env()
-    if "x" not in done and live:
+    if X.MANUAL and "draft" not in done and live:            # manual mode: a draft for Rahul to post, not an API post
+        try:
+            done["draft"] = X.send_draft_photo(png, text)
+        except Exception as e:                               # noqa: BLE001
+            out["x_error"] = str(e)
+    elif "x" not in done and live and not X.MANUAL:
         try:
             q = prev_card_id(day)
             done["x"] = x_post(png, text, creds, q) if q else x_post(png, text, creds)

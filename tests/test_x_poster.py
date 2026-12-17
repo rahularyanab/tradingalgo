@@ -22,8 +22,10 @@ IST = xp.IST
 PASS, FAIL = [], []
 CLOCK = [datetime(2026, 11, 27, 8, 0, tzinfo=IST)]
 feed._now = lambda: CLOCK[0]                     # feed events are stamped with the simulated clock
-LEAN = (xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS)
+DEFAULTS = (xp.DAILY_CAP, xp.POST_ENTRIES, xp.USE_HASHTAGS, xp.POST_QUOTE)    # what ships (lean plan, 2026-12-17)
+LEAN = (12, False, False, False, False)                  # the earlier lean plan (2026-11-30 … 12-16): cap 12, entry + exit posts
 ALL_TRADES = (xp.POST_ADDS, xp.POST_PARTIALS)
+xp.POST_ENTRIES = xp.USE_HASHTAGS = xp.POST_QUOTE = True    # sections 1–7 test the earlier plan; section 8 the lean one
 xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS = 10, True, True, True, True
 xp.POST_ADDS = xp.POST_PARTIALS = False          # sections 2–7 test the full plan's hourly lines; adds/bookings in 7c
                                                      # the older full plan; the last section tests the lean one
@@ -362,7 +364,7 @@ print("default plan")
 FULL = (xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS)
 xp.DAILY_CAP, xp.POST_GREETING, xp.POST_SCAN, xp.POST_HOURLY, xp.CLOSE_ALWAYS = LEAN
 xp.POST_ADDS, xp.POST_PARTIALS = ALL_TRADES
-check("defaults: cap 12 (+ card = 13), no greeting / scan / hourly, close only on no-trade days",
+check("earlier lean plan: cap 12 (+ card = 13), no greeting / scan / hourly, close only on no-trade days",
       LEAN == (12, False, False, False, False), LEAN)
 check("defaults: adds and partial bookings are posted", ALL_TRADES == (True, True), ALL_TRADES)
 xp.QUOTE_FROM, xp.QUOTE_UNTIL = QUOTE_WINDOW
@@ -531,6 +533,158 @@ try:
     check("close post quotes the entry post", QUOTED.get(close_id) == entry_id, (close_id, QUOTED))
 except Exception as e:                                         # noqa: BLE001
     check(f"live quote chain ran ({e!r})", False)
+
+# ── 9. the lean plan that ships (2026-12-17): X flagged the account as spam ─────
+print("lean plan: one post per closed trade, no hashtags, no quote, cap 4")
+check("shipped defaults: cap 4, no entry posts, no hashtags, no daily quote",
+      DEFAULTS == (4, False, False, False), DEFAULTS)
+xp.DAILY_CAP, xp.POST_ENTRIES, xp.USE_HASHTAGS, xp.POST_QUOTE = DEFAULTS
+xp.POST_GREETING = xp.POST_SCAN = xp.POST_HOURLY = xp.CLOSE_ALWAYS = False
+xp.POST_ADDS, xp.POST_PARTIALS = ALL_TRADES
+xp.QUOTE_FROM, xp.QUOTE_UNTIL = QUOTE_WINDOW
+reset("lean_new")
+at(2026, 12, 18, 9, 5); tick()
+check("09:05: no quote post", SENT == [])
+outcomes = [("TARGET", 70.0, 11700.0), ("PROFIT_LOCK", 80.0, 4000.0), ("SL_HIT", 140.0, -7000.0), ("SIGNAL_EXIT", 95.0, 600.0)]
+for i, (hh, (why, px, pnl)) in enumerate(zip((10, 11, 12, 13), outcomes)):
+    at(2026, 12, 18, hh, 0); t = directional(6, strike=24500 + 50 * i); feed.trade_entry(t, 24300, strength="STRONG"); tick()
+    n_before = len(SENT)
+    check(f"{hh}:00 entry: nothing posted", len(SENT) == (i if i else 0), len(SENT))
+    at(2026, 12, 18, hh, 40); feed.trade_exit(t, px, pnl, why, 24250); tick()
+    check(f"{hh}:40 {why}: one post at close", len(SENT) == i + 1, [x[:30] for x in texts()])
+ts_ = texts()
+check("each ending has its own wording",
+      "Target reached" in ts_[0] and "profit lock" in ts_[1] and "Stop-loss hit" in ts_[2] and "signal turned" in ts_[3], [x[:40] for x in ts_])
+check("a post says what was sold, the exit and the result at model size (strong = 3 lots)",
+      "24500 CE short (10:00–10:40)" in ts_[0] and "Sold @ ₹100.00" in ts_[0] and "out @ ₹70.00" in ts_[0]
+      and "+₹11,700" not in ts_[0] and "3 lots, 3/2/1 plan" in ts_[0], ts_[0])
+check("stop-loss post names the spot level that was crossed", "spot went through 24,450" in ts_[2], ts_[2])
+check("no hashtags, no 'NEW TRADE' / 'TRADE CLOSED' template, all within 280",
+      not any("#" in x or "NEW TRADE" in x or "TRADE CLOSED" in x for x in ts_) and all(xp._weight(x) <= 280 for x in ts_), ts_)
+at(2026, 12, 18, 14, 0); t = directional(6, strike=24700); feed.trade_entry(t, 24300, strength="STRONG"); tick()
+at(2026, 12, 18, 14, 40); feed.trade_exit(t, 70.0, 5000.0, "EOD_FLATTEN", 24250); tick()
+check("a 5th trade is past the cap of 4: not posted (Telegram and the day card still show it)", len(SENT) == 4, len(SENT))
+at(2026, 12, 18, 15, 35); feed.pnl_snapshot(0.0, None, label="CLOSE"); tick()
+check("trade day: no text close", len(SENT) == 4 and "2026-12-18" in json.loads(xp.CURSOR.read_text()).get("history", {}))
+reset("lean_strangle")
+at(2026, 12, 21, 8, 0); tick()
+at(2026, 12, 21, 10, 0)
+feed.trade_entry(s_, 24300, strength="STRANGLE", strangle={"ce_strike": 24600, "ce_symbol": "C", "ce_price": 45.0,
+                                                          "pe_strike": 24000, "pe_symbol": "P", "pe_price": 35.0}); tick()
+at(2026, 12, 21, 11, 0); feed.trade_exit(replace(s_, action="STRANGLE_CE", strike=24600), 70.0, -6500.0, "SL_HIT", 24660); tick()
+at(2026, 12, 21, 15, 20); feed.trade_exit(replace(s_, action="STRANGLE_PE", strike=24000), 5.0, 7800.0, "EOD", 24640); tick()
+check("strangle: entry and the first leg's stop are silent; ONE post when the last leg closes, netting both",
+      len(SENT) == 1 and SENT[0][1].startswith("Strangle 24600 CE + 24000 PE is closed")
+      and "Sold CE @ ₹45.00 and PE @ ₹35.00" in SENT[0][1] and "1 lot each leg" in SENT[0][1] and "+₹325" in SENT[0][1], SENT)
+
+# ── 10. manual mode: drafts to Telegram with a Post-on-X button, never the X API ─────
+print("manual mode (X_MODE=manual)")
+import requests as _rq
+
+
+class FakeTG:
+    def __init__(self, status=200, boom=None):
+        self.calls, self.status, self.boom = [], status, boom
+
+    def post(self, url, data=None, files=None, timeout=None, **kw):
+        self.calls.append((url, data, files))
+        if self.boom:
+            raise self.boom
+        st = self.status
+
+        class R:
+            status_code = st
+            def json(s):
+                return {"ok": True, "result": {"message_id": 100 + len(self_.calls)}} if st == 200 else {"ok": False, "description": "bad"}
+        self_ = self
+        return R()
+
+
+xp.ENV_FILE = TMP / "x_manual.env"
+xp.DRAFT_ENV = TMP / "draft.env"
+xp.ENV_FILE.write_text("X_MODE=manual\n")
+check("manual mode with no draft bot configured → dry run (nothing sent anywhere)", xp.load_env()[1] is False and xp.MANUAL)
+xp.DRAFT_ENV.write_text("TELEGRAM_BOT_TOKEN=123:SECRETTOKEN\nTELEGRAM_CHAT_ID=77\n")
+creds_, live_ = xp.load_env()
+check("manual mode needs only the draft bot, no X keys; no planned delay; no cap",
+      live_ is True and xp.MANUAL and xp.DELAY_MIN == 0 and xp._cap() == xp.MANUAL_CAP, (live_, xp.DELAY_MIN))
+tg = FakeTG()
+text = "Target reached on the Nifty 24500 CE short (10:00–10:40).\nSold @ ₹100.00; out @ ₹70.00 (+25.0 pts).\nResult +₹11,700 on 3 lots, 3/2/1 plan."
+ok, retry, mid = xp.send_draft(text, {}, None, http=tg)
+url, data, _f = tg.calls[0]
+btn = json.loads(data["reply_markup"])["inline_keyboard"][0][0]
+check("draft: sendMessage to the draft chat, text exactly as it would be posted, no parse mode",
+      ok and url.endswith("/sendMessage") and "SECRETTOKEN" in url and data["chat_id"] == "77" and data["text"] == text
+      and "parse_mode" not in data, (url[-12:], data))
+check("draft: the button opens the X composer with exactly that text",
+      btn["text"] == "Post on X" and btn["url"].startswith("https://x.com/intent/post?text=")
+      and urllib.parse.unquote(btn["url"].split("text=", 1)[1]) == text, btn)
+long_text = "₹" * 270
+check("a text too long for a URL button is still sent, just without the button",
+      xp.intent_url(long_text) is None and "reply_markup" not in xp._draft_data(long_text, "text"))
+check("Telegram 500 → retry later; 400 → give up",
+      xp.send_draft(text, {}, None, http=FakeTG(500))[:2] == (False, True) and xp.send_draft(text, {}, None, http=FakeTG(400))[:2] == (False, False))
+res = xp.send_draft(text, {}, None, http=FakeTG(boom=_rq.ConnectionError("HTTPSConnectionPool bot123:SECRETTOKEN/sendMessage")))
+check("a network error is retryable and never carries the bot token", res[:2] == (False, True) and "SECRETTOKEN" not in res[2], res)
+tg = FakeTG()
+check("photo draft: sendPhoto with the card and the post text as caption",
+      xp.send_draft_photo(b"\x89PNG", "caption", http=tg).isdigit() and tg.calls[0][0].endswith("/sendPhoto")
+      and tg.calls[0][1]["caption"] == "caption" and "photo" in tg.calls[0][2])
+# three versions of each closed-trade post: the same facts, different words
+F_ = xp.F
+def _pos(structure="CALL_SELL"):
+    legs = [{"leg": "CE", "strike": 24500, "price": 100.0, "symbol": "S"}]
+    if structure == "STRANGLE":
+        legs = [{"leg": "CE", "strike": 24600, "price": 45.0, "symbol": "C"}, {"leg": "PE", "strike": 24000, "price": 35.0, "symbol": "P"}]
+    return F_.new_position({"position_id": "x", "strength": "STRONG", "structure": structure, "entry_lots": 6, "legs": legs,
+                            "sl_spot": 24450, "sl_spot_put": 23950, "ts": "2026-12-22T10:00:00+05:30"})
+def _exit(reason, leg="CE"):
+    return {"type": "EXIT", "ts": "2026-12-22T15:25:00+05:30", "leg": leg, "strike": 24500, "exit_price": 92.15,
+            "points": -10.6 if reason in ("SL_HIT", "EOD_FLATTEN") else 10.6, "reason": reason}
+bad = []
+seen_reasons = ("TARGET", "PROFIT_LOCK", "PROFIT_BOOK", "SL_HIT", "SIGNAL_EXIT", "EOD_FLATTEN", "MANUAL_EXIT")
+for structure in ("CALL_SELL", "STRANGLE"):
+    for r in seen_reasons:
+        vs = xp.closed_variants(_exit(r), _pos(structure), -1378 if r in ("SL_HIT", "EOD_FLATTEN") else 1378, 2, False)
+        facts = ["₹92.15", "3/2/1 plan", "10:00", "15:25", "10.6 pts", "1,378"] + (["₹100.00"] if structure == "CALL_SELL" else ["₹45.00", "₹35.00"])
+        if r == "SL_HIT" and structure == "CALL_SELL":
+            facts.append("24,450")
+        ok_ = (len(vs) == 3 and len(set(vs)) == 3 and all(xp._weight(v) <= 280 and "…" not in v and "#" not in v for v in vs)
+               and all(all(f in v for f in facts) for v in vs))
+        if not ok_:
+            bad.append((structure, r, [[f for f in facts if f not in v] for v in vs], [xp._weight(v) for v in vs]))
+check("every ending, directional and strangle: 3 different wordings, same facts (entry, exit, points, ₹, times, plan), ≤280, no hashtags",
+      not bad, bad)
+check("the loss is not softened: a stop-loss version says stop-loss / stopped out and the minus figures",
+      all(("Stop-loss" in v or "Stopped out" in v) and "−₹1,378" in v and "−10.6 pts" in v
+          for v in xp.closed_variants(_exit("SL_HIT"), _pos(), -1378, 2, False)))
+vs = xp.closed_variants(_exit("TARGET"), _pos(), 1378, 2, False)
+tg = FakeTG()
+ok, retry, mid = xp.send_draft(vs[0], {}, None, variants=vs, http=tg)
+data = tg.calls[0][1]
+row = json.loads(data["reply_markup"])["inline_keyboard"][0]
+check("draft with versions: one message showing all three, three buttons, each opening X with its own version",
+      ok and all(f"Version {i}\n{v}" in data["text"] for i, v in enumerate(vs, 1)) and [b["text"] for b in row] == ["Post v1", "Post v2", "Post v3"]
+      and all(urllib.parse.unquote(b["url"].split("text=", 1)[1]) == v for b, v in zip(row, vs)), (data["text"][:80], row))
+# end to end: the poster in manual mode sends every closed trade (no cap of 4), through the default poster
+tg = FakeTG()
+real_requests = xp.requests
+xp.requests = type("R", (), {"post": staticmethod(tg.post), "RequestException": _rq.RequestException})
+xp.DAILY_CAP, xp.POST_ENTRIES, xp.USE_HASHTAGS, xp.POST_QUOTE = DEFAULTS
+reset("manual_day")
+at(2026, 12, 22, 8, 0); xp.run_once({}, True, now=CLOCK[0])
+for i, hh in enumerate((10, 11, 12, 13, 14, 15)):
+    at(2026, 12, 22, hh, 0); t = directional(6, strike=24500 + 50 * i); feed.trade_entry(t, 24300, strength="STRONG")
+    xp.run_once({}, True, now=CLOCK[0])
+    at(2026, 12, 22, hh, 20); feed.trade_exit(t, 70.0, 3000.0, "TARGET", 24250); xp.run_once({}, True, now=CLOCK[0])
+check("manual: all 6 closed trades are sent as drafts (the cap of 4 is an API-mode rule); entries are not",
+      len(tg.calls) == 6 and all(c[0].endswith("/sendMessage") for c in tg.calls), len(tg.calls))
+check("…each with three versions and three buttons", all("Version 3" in c[1]["text"] and len(json.loads(c[1]["reply_markup"])["inline_keyboard"][0]) == 3
+                                                          for c in tg.calls))
+xp.requests = real_requests
+xp.ENV_FILE.write_text("X_LIVE=0\n"); xp.load_env()
+check("back to API mode when X_MODE is not manual", xp.MANUAL is False and xp._cap() == xp.DAILY_CAP)
+xp.DAILY_CAP, xp.POST_ENTRIES, xp.USE_HASHTAGS, xp.POST_QUOTE = LEAN[0], True, True, True
 
 # ── 7. credentials ────────────────────────────────────────────────────────────
 print("credentials")
