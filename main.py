@@ -45,6 +45,7 @@ import schedule
 import paths as _paths
 import control as _control
 import entry_guard as _entry_guard
+import margin_tier as _tier
 from publish import signal_feed as _feed
 _paths.ensure_dirs()          # per-instance logs/ and data/ (no-op for the default instance)
 
@@ -378,6 +379,8 @@ _day_realised_pnl: float              = 0.0     # cumulative realised P&L today 
 _day_pnl_reset_date = None       # last date _day_realised_pnl was reset — detects day rollover
 _day_loss_alerted: bool = False  # True once the daily-loss breaker has alerted for the day (avoids spamming)
 _day_profit_locked: bool = False  # True once today's realised P&L has reached DAY_PROFIT_ARM_PNL (latched for the day)
+_size_mult: int = 1            # margin tier in force: lot counts and rupee limits are config's x this
+_size_date = None              # the day it was read from the broker's margin
 _ext_close_strikes: dict = {}    # trade key -> consecutive checks that found it flat at the broker (manual close)
 _guard_alerted: set = set()      # one-shot alert keys for the intra-scan guard (avoids a message per minute)
 _eod_verify: list = []         # legs the EOD flatten just tried to close — checked against the broker by verify_eod_flatten()
@@ -1066,6 +1069,7 @@ def _save_state():
         # Day-level risk state — without this a mid-day restart (deploys!) would forget
         # what was already banked/lost today and silently disarm the profit lock.
         "day_realised_pnl": _day_realised_pnl, "day_profit_locked": _day_profit_locked,
+        "size_mult": _size_mult if _size_date == datetime.now().date() else None,
     }
 
     if trade:
@@ -1133,7 +1137,7 @@ def _restore_positions_from_kite():
     manually in the same account. Cross-checks against live positions so a
     stale/closed trade doesn't get resurrected.
     """
-    global strangle_legs, _day_realised_pnl, _day_profit_locked, _day_pnl_reset_date
+    global strangle_legs, _day_realised_pnl, _day_profit_locked, _day_pnl_reset_date, _size_date
 
     if not _STATE_FILE.exists():
         logger.info("No persisted trade state — starting flat.")
@@ -1149,6 +1153,9 @@ def _restore_positions_from_kite():
         _day_realised_pnl   = float(state.get("day_realised_pnl", 0.0))
         _day_profit_locked  = bool(state.get("day_profit_locked", False))
         _day_pnl_reset_date = datetime.now().date()   # so run_scan doesn't zero it as a "new day"
+        if state.get("size_mult"):                    # a restart keeps the size the day started with
+            _set_size(int(state["size_mult"]))
+            _size_date = datetime.now().date()
         if _day_realised_pnl or _day_profit_locked:
             logger.info(
                 f"Restored day state: realised ₹{_day_realised_pnl:,.0f}  "
@@ -2868,6 +2875,35 @@ def _handle_management_decision(decision, trade, spot, tl, rsi, opt, oc, df):
     send_management_alert(decision, trade, spot, new_signal)
 
 
+def _set_size(mult: int) -> None:
+    """Scale every lot count and rupee limit to `mult` in all the modules that hold a copy."""
+    global _size_mult
+    _size_mult = mult
+    _tier.apply(mult, [sys.modules[__name__], sys.modules[combine_signals.__module__], sys.modules[trailing_lock.__module__]])
+
+
+def _size_for_today(kite) -> None:
+    """Once a day, while flat: pick the margin tier from the broker's available margin. Until a read succeeds the
+    bot trades the smallest tier and asks again at the next scan."""
+    global _size_date
+    if not _tier.enabled(SETTINGS) or _size_date == datetime.now().date() or monitor.trade is not None:
+        return
+    try:
+        available = _tier.available_margin(kite)
+    except Exception as e:                                                     # noqa: BLE001 - size must never stop a scan
+        logger.warning(f"Margin check failed, staying at the smallest size: {e}")
+        _set_size(1)
+        return
+    _set_size(_tier.multiplier(available))
+    _size_date = datetime.now().date()
+    c = _tier.config
+    line = (f"margin ₹{available:,.0f} → lots {c.LOTS_STRONG}/{c.LOTS_MODERATE}/{c.LOTS_STRANGLE} "
+            f"(strong/moderate/strangle), daily loss limit ₹{DAILY_MAX_LOSS:,}")
+    logger.info(f"Today's size: {line}")
+    _post(f"💼 *Today's size*: {line}")
+    _save_state()
+
+
 def run_scan():
     global strangle_legs, _signal_exit_blocked, _signal_exit_reset_date
     global _signal_exit_cooldown, _reentry_count
@@ -2895,6 +2931,7 @@ def run_scan():
 
     try:
         kite = _get_kite()
+        _size_for_today(kite)
 
         df   = fetch_nifty_candles(kite)
         _announce_broker_ok()

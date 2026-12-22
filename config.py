@@ -112,22 +112,38 @@ FRIDAY_STRANGLE_CUTOFF = 12       # no new strangles on Friday after 12:00 PM �
                                    # (holding into Sat/Sun); moot now that strangles flatten same-day, kept as-is
 STRANGLE_SL_BUFFER     = 50       # same as directional (80 pts made losses bigger)
 
+# ── Size by available margin (Rahul 22 Dec 2026) ──────────────────
+# The lot counts and rupee limits in this file are for ONE tier (3/2/1 lots, ₹5,000 daily loss). Once a day, while flat,
+# the owner's bot reads its available margin and multiplies all of TIER_SCALED by margin // MARGIN_PER_TIER, never below 1:
+# under ₹10 lakh = 1x (3/2/1), ₹10-15 lakh = 2x (6/4/2), ₹15-20 lakh = 3x (9/6/3) ... up to MARGIN_TIER_MAX
+# (4x = 24 pyramided lots; more would pass the exchange's per-order quantity limit). The size then holds for the day.
+# The public plans (publish/) stay 3/2/1. Profile instances size from their profile instead (margin_tier.py).
+MARGIN_TIER_SIZING = True
+MARGIN_PER_TIER    = 500_000
+MARGIN_TIER_MAX    = 4
+TIER_SCALED = (
+    "LOTS_STRONG", "LOTS_MODERATE", "LOTS_STRANGLE", "MAX_LOTS_DIRECTIONAL", "MAX_LOTS_STRANGLE_LEG", "PYRAMID_STEP_LOTS",
+    "PROTECTED_MAX_LOTS", "PROTECTED_MIN_LOTS", "MARGIN_STEP_LOTS", "MARGIN_FLOOR_LOTS", "HEDGE_ADD_STEP_LOTS",
+    "LATE_ENTRY_LOTS", "LATE_RED_DAY_LOTS", "DAILY_MAX_LOSS", "PROFIT_LOCK_ARM_PNL", "STRANGLE_LOCK_ARM_PNL",
+    "PROFIT_BOOK_STEP1_PNL", "PROFIT_BOOK_STEP2_PNL", "PROFIT_BOOK_STEP_LOTS", "DAY_PROFIT_ARM_PNL",
+)
+
 # ── Lot sizing ────────────────────────────────────────────────────
 # These are STARTING sizes only. Positions can pyramid up to MAX_LOTS_*
 # below while in profit — see the Pyramiding section.
-LOTS_STRONG        = 6            # directional STRONG signal (3/3)   — doubled from 3 on 2026-11-21
-LOTS_MODERATE      = 4            # directional MODERATE signal (2/3) — doubled from 2
-LOTS_STRANGLE      = 4            # each leg of a strangle (non-directional) — doubled from 2
+LOTS_STRONG        = 3            # directional STRONG signal (3/3), per margin tier
+LOTS_MODERATE      = 2            # directional MODERATE signal (2/3), per margin tier
+LOTS_STRANGLE      = 1            # each leg of a strangle (non-directional), per margin tier
 
-# A new entry the broker refuses for margin is retried at once with fewer lots: LOTS_STRONG 6 -> 4 -> 2 (step 2, never below the floor).
+# A new entry the broker refuses for margin is retried at once with fewer lots: LOTS_STRONG 3 -> 2 -> 1 (step 1 per tier, never below the floor).
 # Per-user profile instances override both to 1 (userprofile.py), i.e. one lot at a time down to 1, as before.
-MARGIN_STEP_LOTS   = 2            # lots removed per retry
-MARGIN_FLOOR_LOTS  = 2            # the smallest size it will still try; refused at this size = no trade
+MARGIN_STEP_LOTS   = 1            # lots removed per retry
+MARGIN_FLOOR_LOTS  = 1            # the smallest size it will still try; refused at this size = no trade
 # More hedge before less size (Rahul 2026-12-08): a hedged SELL refused for margin first buys HEDGE_ADD_STEP_LOTS more hedge
 # lots and tries the SAME size again, up to HEDGE_MAX_MULTIPLE x the lots being sold (6 sold: hedge 6 -> 8 -> 10 -> 12).
 # Only then is the size stepped down (6 -> 4 -> 2), and once something sells, hedge above HEDGE_MAX_MULTIPLE x the sold
 # lots is sold back (4 sold: keep 8). 0 = the old rule (hedge bought once, only the sell steps down).
-HEDGE_ADD_STEP_LOTS = 2
+HEDGE_ADD_STEP_LOTS = 1
 HEDGE_MAX_MULTIPLE  = 2
 
 # ── A hedge that registers late (1 and 3 Dec 2026) ─────────────────
@@ -154,10 +170,10 @@ LOSS_ROOM_SIZING       = True
 # ── Pyramiding (scale into strength, never into weakness) ─────────
 # Never applied on entry — only added on top of an already-profitable
 # position, so the risk on fresh capital never changes from today's sizing.
-MAX_LOTS_DIRECTIONAL    = 12      # pyramid ceiling for CALL_SELL/PUT_SELL — same cap for STRONG and MODERATE starts (doubled from 6)
-MAX_LOTS_STRANGLE_LEG   = 8       # pyramid ceiling per leg for STRANGLE (doubled from 4)
+MAX_LOTS_DIRECTIONAL    = 6      # pyramid ceiling for CALL_SELL/PUT_SELL — same cap for STRONG and MODERATE starts, per margin tier
+MAX_LOTS_STRANGLE_LEG   = 4       # pyramid ceiling per leg for STRANGLE, per margin tier
 PYRAMID_CONFIRM_CANDLES = 2       # consecutive in-profit + same-direction MODERATE+ candles before adding lots
-PYRAMID_STEP_LOTS       = 4       # lots added per pyramid step (last step trimmed to not overshoot the cap) (doubled from 2)
+PYRAMID_STEP_LOTS       = 2       # lots added per pyramid step (last step trimmed to not overshoot the cap)
 
 # ── Scheduler ─────────────────────────────────────────────────────
 MARKET_OPEN_HOUR   = 9
@@ -173,11 +189,11 @@ MAX_ROLLS_PER_DAY        = 2
 BREAKOUT_CONFIRM_CANDLES = 2     # consecutive scans above resistance to confirm breakout
 REVERSAL_CONFIRM_CANDLES = 2     # consecutive reversal candles before adding hedge
 CLEAN_CONFIRM_CANDLES    = 2     # consecutive clean candles before removing hedge
-DAILY_MAX_LOSS           = 10000 # ₹ daily hard stop (realised + unrealised) — force-closes the open
+DAILY_MAX_LOSS           = 5000 # ₹ daily hard stop (realised + unrealised) — force-closes the open
                                   # position the instant it's breached, in addition to blocking new entries
-PROFIT_LOCK_ARM_PNL      = 3000  # ₹ unrealised (at entry lot size) to arm the trailing lock
+PROFIT_LOCK_ARM_PNL      = 1500  # ₹ unrealised (at entry lot size) to arm the trailing lock
 PROFIT_LOCK_GIVEBACK_PCT = 0.35  # exit if unrealised retraces this fraction from its peak once armed
-STRANGLE_LOCK_ARM_PNL    = 2000  # ₹ strangle profit (both legs, incl. a leg already closed, at entry size) that arms the same lock — 7 Dec 2026
+STRANGLE_LOCK_ARM_PNL    = 1000  # ₹ strangle profit (both legs, incl. a leg already closed, at entry size) that arms the same lock — 7 Dec 2026
 
 # ── Day-profit protection ──────────────────────────────────────────
 # Once the algo has BANKED this much realised profit today, the rest of the
@@ -186,11 +202,11 @@ STRANGLE_LOCK_ARM_PNL    = 2000  # ₹ strangle profit (both legs, incl. a leg a
 # i.e. the stop-loss on everything after that is simply the profit already
 # banked. Below the arm level nothing changes (normal sizing, normal
 # DAILY_MAX_LOSS). Latches for the rest of the day once armed.
-DAY_PROFIT_ARM_PNL  = 5000       # ₹ realised today that arms protected mode
+DAY_PROFIT_ARM_PNL  = 2500       # ₹ realised today that arms protected mode
 DAY_PROFIT_FLOOR    = 0          # ₹ protected mode: day P&L may not fall below this (0 = stay green)
-PROTECTED_MAX_LOTS  = 4          # protected mode: cap on lots for any NEW trade (reduced down to 1 until it fits
+PROTECTED_MAX_LOTS  = 2          # protected mode: cap on lots for any NEW trade (reduced down to 1 until it fits
                                   # under the floor — see _protected_lots in main.py)
-PROTECTED_MIN_LOTS  = 2            # ...but never below this (Rahul 2026-12-10: sizes are 2/4/6); 1 for profile instances
+PROTECTED_MIN_LOTS  = 1            # ...but never below this (sizes are 1/2/3 per margin tier)
 PROTECTED_DELTA_EST = 0.6        # rough option delta used to estimate the loss per lot at the SL
 
 # ── Telegram dashboard wording (display only — never affects entries or exits) ──
@@ -206,7 +222,7 @@ DASH_SL_PROGRESS_RISK   = 0.7    # … → "AT RISK"
 # strangle's per-leg 2 -> 1). Signals and exits are unchanged.
 LATE_ENTRY_HOUR        = 14
 LATE_ENTRY_MIN         = 0
-LATE_ENTRY_LOTS        = 2       # owner bot (2026-11-30): every new entry after the cut-off is this many lots (never more than the
+LATE_ENTRY_LOTS        = 1       # owner bot (2026-11-30): every new entry after the cut-off is this many lots (never more than the
                                  # signal's). 0 = use the factor below instead — per-user profile instances do (userprofile.py).
 LATE_ENTRY_SIZE_FACTOR = 0.5     # fraction of the signal's lots, rounded down, never below 1 (only when LATE_ENTRY_LOTS = 0)
 LATE_RED_DAY_LOTS      = 1       # Rahul 2026-11-30: if the day has booked no profit by the cut-off (realised P&L <= 0), every new
@@ -231,9 +247,9 @@ GUARD_INTERVAL_SECONDS = 60
 # Replaces the old single-shot "cut to 1 lot at ₹5000" partial lock with
 # staged booking; the trailing lock above still protects whatever's left
 # running between/after these steps.
-PROFIT_BOOK_STEP1_PNL = 10000    # ₹ unrealised → book PROFIT_BOOK_STEP_LOTS lots
-PROFIT_BOOK_STEP2_PNL = 15000    # ₹ unrealised → book another PROFIT_BOOK_STEP_LOTS lots (remainder runs to EOD)
-PROFIT_BOOK_STEP_LOTS = 4        # lots booked at each ladder step (always leaves at least 1 running)
+PROFIT_BOOK_STEP1_PNL = 5000    # ₹ unrealised → book PROFIT_BOOK_STEP_LOTS lots
+PROFIT_BOOK_STEP2_PNL = 7500    # ₹ unrealised → book another PROFIT_BOOK_STEP_LOTS lots (remainder runs to EOD)
+PROFIT_BOOK_STEP_LOTS = 2        # lots booked at each ladder step (always leaves at least 1 running)
 
 # ── Same-direction re-entry after a SIGNAL_EXIT ───────────────────
 # A signal exit blocks re-entry in that direction briefly, then allows it back

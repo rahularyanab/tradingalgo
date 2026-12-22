@@ -15,6 +15,9 @@ sys.path.insert(0, os.getcwd())
 os.environ["TELEGRAM_BOT_TOKEN"] = os.environ["TELEGRAM_CHAT_ID"] = ""     # tests must never post to the live Telegram bot (the local .env holds its token)
 os.environ["SIGNAL_FEED"] = "0"                                        # fake trades must never reach the public signal outbox (logs/signal_outbox.jsonl)
 import main
+import config
+config.MARGIN_TIER_SIZING = False
+main._set_size(2)                 # these cases are written at the ₹10 lakh tier: 6/4/2 lots, ₹10,000 a day
 
 TMP = Path(tempfile.mkdtemp())
 main.JOURNAL_PATH = TMP / "journal.csv"

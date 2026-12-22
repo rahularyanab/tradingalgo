@@ -29,6 +29,8 @@ import entry_guard                                                # noqa: E402
 import data.sr_database as _srdb                                  # noqa: E402
 _srdb._DB_FILE = TMP / "sr.json"
 import main                                                       # noqa: E402
+config.MARGIN_TIER_SIZING = False
+main._set_size(2)                 # these cases are written at the ₹10 lakh tier: 6/4/2 lots, ₹10,000 a day
 import broker.angel as A                                          # noqa: E402
 from data import option_chain as ocmod                            # noqa: E402
 from signals.combiner import FinalSignal                          # noqa: E402

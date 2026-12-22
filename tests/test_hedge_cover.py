@@ -18,6 +18,9 @@ os.environ.pop("ALGO_USER_DIR", None)
 import config                                                     # noqa: E402
 import userprofile                                                # noqa: E402
 import main                                                       # noqa: E402
+config.MARGIN_TIER_SIZING = False
+main._set_size(2)                 # these cases are written at the ₹10 lakh tier: 6/4/2 lots, ₹10,000 a day
+main.LATE_RED_DAY_LOTS = 1        # ...and with a 1-lot red-day minimum (it scales with the tier: test_margin_tier.py)
 
 TMP = Path(tempfile.mkdtemp())
 main.JOURNAL_PATH = TMP / "journal.csv"
@@ -220,7 +223,7 @@ check("factor rule: 3 -> 1, 2 -> 1, 1 -> 1", (late("CALL_SELL", 3, 14), late("CA
 main.LATE_ENTRY_LOTS = 2
 
 print("\n[13] not green by 14:00: minimum size, no pyramiding")
-check("shipped default is 1 lot", config.LATE_RED_DAY_LOTS == 1 and main.LATE_RED_DAY_LOTS == 1)
+check("1-lot minimum in force", main.LATE_RED_DAY_LOTS == 1)
 for pnl, label in ((-5598.0, "red day"), (0.0, "flat day")):
     main._day_realised_pnl = pnl
     check(f"{label}: 14:00 onward strong 6 -> 1, moderate 4 -> 1, strangle 4 -> 1",

@@ -217,7 +217,7 @@ def main():
     nv = indices.values_for("NIFTY")
     diff = {k: (getattr(config, k), v) for k, v in nv.items() if getattr(config, k) != v}
     check("every index-dependent config default equals the NIFTY table (no profile = Nifty, as before)", not diff, str(diff))
-    check("owner defaults: lots 6/4/4, NFO, lot 65", (config.LOTS_STRONG, config.LOTS_MODERATE, config.LOTS_STRANGLE, config.NFO_EXCHANGE, config.NIFTY_LOT_SIZE) == (6, 4, 4, "NFO", 65))
+    check("owner defaults (one margin tier): lots 3/2/1, NFO, lot 65", (config.LOTS_STRONG, config.LOTS_MODERATE, config.LOTS_STRANGLE, config.NFO_EXCHANGE, config.NIFTY_LOT_SIZE) == (3, 2, 1, "NFO", 65))
     check("owner instance is never paper", config.BROKER_PAPER is False and config.SETTINGS is None)
     check("owner premium cap: sells at most Rs 125 (Rahul 2026-12-08)", config.SELL_PREMIUM_MAX == 125.0 and config.SELL_PREMIUM_MIN == 0)
 
