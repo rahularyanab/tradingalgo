@@ -31,6 +31,7 @@ _srdb._DB_FILE = TMP / "sr.json"
 import main                                                       # noqa: E402
 config.MARGIN_TIER_SIZING = False
 main._set_size(2)                 # these cases are written at the ₹10 lakh tier: 6/4/2 lots, ₹10,000 a day
+main.EXTRA_SIZE_CUTS = True       # ...and cover the size cuts profile instances keep (off for the owner: test_margin_tier.py)
 import broker.angel as A                                          # noqa: E402
 from data import option_chain as ocmod                            # noqa: E402
 from signals.combiner import FinalSignal                          # noqa: E402
@@ -378,10 +379,10 @@ p_ = FinalSignal(action="PUT_SELL", strength="STRONG", score=3, lots=6, strike=K
                  expiry=EXP1.strftime("%d-%b-%Y"), spot_price=f0.spot)
 out, _p = sized(p_, -4901.0)
 check("put sell, 30 Nov-like: ₹5,099 of room and a 150-point stop -> skipped (1 lot risks ₹5,850)", out.action == "NO_SIGNAL" and out.lots == 0, str((out.action, out.lots)))
-main.LOSS_ROOM_SIZING = False
+main.EXTRA_SIZE_CUTS = False
 out, pyr = sized(directional(6, True), -9614.0)
 check("switched off: untouched", out.lots == 6 and out.action == "CALL_SELL" and not pyr)
-main.LOSS_ROOM_SIZING = True
+main.EXTRA_SIZE_CUTS = True
 day(0.0)
 
 print("\n[9] more hedge before less size: hedge 6 -> 8 -> 10 -> 12, then 4 sold with 8 kept")
@@ -582,15 +583,11 @@ check("partial booking: P&L at the fill; the public figure keeps the value of th
       and abs(posted[0][0] - 114.525) < 1e-6 and abs(posted[0][1] - (booked + (5.55 - 5.65) * 2 * LOT)) < 0.01, str((main._day_realised_pnl, posted)))
 main.HEDGE_COVER_WAIT_SEC = config.HEDGE_COVER_WAIT_SEC
 
-print("\n[12] protection never cuts below 2 lots for the owner (sizes are 2/4/6); 1 for profile instances")
+print("\n[12] protected mode with the extra size cuts: capped, and down to 1 lot if that is all that fits")
 main._day_profit_locked, main._day_realised_pnl = True, 5317.0
-check("10 Dec 12:45: 6 asked, Rs 5,317 booked, stop 150.6 pts -> 2 lots (was 1)", config.PROTECTED_MIN_LOTS == 2 and main._protected_lots(6, 150.6) == 2, str(main._protected_lots(6, 150.6)))
-check("a bigger cushion still allows more (up to 4)", main._protected_lots(6, 20.0) == 4 and main._protected_lots(4, 20.0) == 4)
+check("6 asked, ₹5,317 booked, stop 150.6 pts -> 1 lot", main._protected_lots(6, 150.6) == 1, str(main._protected_lots(6, 150.6)))
+check("a bigger cushion allows up to the cap", main._protected_lots(6, 20.0) == main.PROTECTED_MAX_LOTS)
 check("a 1-lot signal is not raised", main._protected_lots(1, 150.6) == 1)
-main.PROTECTED_MIN_LOTS = 1
-check("profile rule: down to 1", main._protected_lots(6, 150.6) == 1
-      and userprofile.build(userprofile.parse('[broker]\nname = "zerodha"\n[capital]\ntotal = 1300000\n'), {"MAX_START_LOTS": 3}).config_values["PROTECTED_MIN_LOTS"] == 1)
-main.PROTECTED_MIN_LOTS = config.PROTECTED_MIN_LOTS
 main._day_profit_locked, main._day_realised_pnl = False, 0.0
 check("normal mode untouched", main._protected_lots(6, 150.6) == 6)
 

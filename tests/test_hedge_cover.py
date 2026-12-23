@@ -20,6 +20,7 @@ import userprofile                                                # noqa: E402
 import main                                                       # noqa: E402
 config.MARGIN_TIER_SIZING = False
 main._set_size(2)                 # these cases are written at the ₹10 lakh tier: 6/4/2 lots, ₹10,000 a day
+main.EXTRA_SIZE_CUTS = True       # ...and cover the size cuts profile instances keep (off for the owner: test_margin_tier.py)
 main.LATE_RED_DAY_LOTS = 1        # ...and with a 1-lot red-day minimum (it scales with the tier: test_margin_tier.py)
 
 TMP = Path(tempfile.mkdtemp())
@@ -201,8 +202,7 @@ print("\n[11] the minute check is scheduled")
 src = (ROOT / "main.py").read_text()
 check("sell_pending_hedges runs on the guard interval", "schedule.every(GUARD_INTERVAL_SECONDS).seconds.do(sell_pending_hedges)" in src)
 
-print("\n[12] late entries: 2 lots after 14:00 for the owner's bot")
-check("shipped default is 2 lots", config.LATE_ENTRY_LOTS == 2 and main.LATE_ENTRY_LOTS == 2)
+print("\n[12] late entries after 14:00 with the extra size cuts (profile instances)")
 main._day_realised_pnl = 1500.0          # a green day: only the plain late cut applies
 
 
@@ -212,15 +212,11 @@ def late(action, lots, hour, minute=0):
     return sig.strangle_lots if action == "STRANGLE" else sig.lots
 
 
-check("14:00 onward: strong 6 -> 2, moderate 4 -> 2, strangle 4 -> 2", (late("CALL_SELL", 6, 14), late("PUT_SELL", 4, 14, 45), late("STRANGLE", 4, 14, 30)) == (2, 2, 2))
-check("never raises a smaller signal: 2 -> 2, 1 -> 1", (late("CALL_SELL", 2, 14), late("CALL_SELL", 1, 14)) == (2, 1))
+check("14:00 onward: strong 6 -> 3, moderate 4 -> 2, strangle 4 -> 2", (late("CALL_SELL", 6, 14), late("PUT_SELL", 4, 14, 45), late("STRANGLE", 4, 14, 30)) == (3, 2, 2))
+check("factor rule: 3 -> 1, 2 -> 1, 1 -> 1", (late("CALL_SELL", 3, 14), late("CALL_SELL", 2, 14), late("CALL_SELL", 1, 14)) == (1, 1, 1))
 check("13:59 is unchanged", (late("CALL_SELL", 6, 13, 59), late("PUT_SELL", 4, 10)) == (6, 4))
 st = userprofile.build(userprofile.parse('[broker]\nname = "zerodha"\n[capital]\ntotal = 1300000\n'), {"MAX_START_LOTS": 3})
-check("profile instances (Angel, index paper bots) keep the factor rule", st.config_values["LATE_ENTRY_LOTS"] == 0)
-main.LATE_ENTRY_LOTS = 0
-check("factor rule: 3 -> 1, 2 -> 1, 1 -> 1", (late("CALL_SELL", 3, 14), late("CALL_SELL", 2, 14), late("CALL_SELL", 1, 14)) == (1, 1, 1))
-
-main.LATE_ENTRY_LOTS = 2
+check("profile instances (Angel, index paper bots) keep the extra cuts", st.config_values["EXTRA_SIZE_CUTS"] is True)
 
 print("\n[13] not green by 14:00: minimum size, no pyramiding")
 check("1-lot minimum in force", main.LATE_RED_DAY_LOTS == 1)
@@ -236,15 +232,13 @@ main._apply_late_entry_sizing(sig, now=datetime(2026, 12, 1, 14, 30))
 check("the signal says why (red-day note, not the plain late note)", any("not green" in r for r in sig.reasons) and not any("Late entry" in r for r in sig.reasons))
 check("no-trade signals are left alone", main._apply_late_entry_sizing(NS(action="NO_TRADE", lots=0, reasons=[]), now=datetime(2026, 12, 1, 14)).lots == 0)
 main._day_realised_pnl = 1.0
-check("green by ₹1: back to the plain late cut (6 -> 2) and no red-day flag",
-      late("CALL_SELL", 6, 14) == 2 and not main._late_red_day(datetime(2026, 12, 1, 14, 30)))
+check("green by ₹1: back to the plain late cut (6 -> 3) and no red-day flag",
+      late("CALL_SELL", 6, 14) == 3 and not main._late_red_day(datetime(2026, 12, 1, 14, 30)))
 main._day_realised_pnl = -3000.0
 main.LATE_RED_DAY_LOTS = 0
-check("LATE_RED_DAY_LOTS = 0 switches it off", late("CALL_SELL", 6, 14) == 2 and not main._late_red_day(datetime(2026, 12, 1, 14, 30)))
+check("LATE_RED_DAY_LOTS = 0 switches it off", late("CALL_SELL", 6, 14) == 3 and not main._late_red_day(datetime(2026, 12, 1, 14, 30)))
 main.LATE_RED_DAY_LOTS = 1
-main.LATE_ENTRY_LOTS = 0
 check("profile instances (factor rule) also drop to 1 on a red day", late("CALL_SELL", 4, 14) == 1)
-main.LATE_ENTRY_LOTS = 2
 main._day_realised_pnl = 0.0
 
 print("\n[entry] a hedge BUY must show filled before anything is sold against it (1 and 3 Dec 2026: sold ~0.1 s later)")

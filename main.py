@@ -68,11 +68,10 @@ from config import (
     DAILY_MAX_LOSS, REENTRY_COOLDOWN_CANDLES, MAX_SAME_DIR_REENTRIES,
     MAX_LOTS_DIRECTIONAL, MAX_LOTS_STRANGLE_LEG, LOW_PREMIUM_THRESHOLD, MARGIN_STEP_LOTS, MARGIN_FLOOR_LOTS,
     DAY_PROFIT_ARM_PNL, DAY_PROFIT_FLOOR, PROTECTED_MAX_LOTS, PROTECTED_DELTA_EST,
-    PROTECTED_MIN_LOTS,
-    ENTRY_MARGIN_RETRIES, ENTRY_MARGIN_RETRY_SEC, LOSS_ROOM_SIZING,
+    ENTRY_MARGIN_RETRIES, ENTRY_MARGIN_RETRY_SEC, EXTRA_SIZE_CUTS,
     HEDGE_ADD_STEP_LOTS, HEDGE_MAX_MULTIPLE,
     GUARD_INTERVAL_SECONDS, SETTINGS,
-    LATE_ENTRY_HOUR, LATE_ENTRY_MIN, LATE_ENTRY_SIZE_FACTOR, LATE_ENTRY_LOTS,
+    LATE_ENTRY_HOUR, LATE_ENTRY_MIN, LATE_ENTRY_SIZE_FACTOR,
     LATE_RED_DAY_LOTS,
     HEDGE_COVER_WAIT_SEC, HEDGE_SELL_RETRIES, HEDGE_SELL_RETRY_SEC, HEDGE_PENDING_GIVE_UP_MIN,
 )
@@ -907,16 +906,17 @@ def _update_day_lock():
     _day_profit_locked = True
     if monitor.trade is not None:
         monitor.trade.pyramid_disabled = True      # no scaling up an already-open trade either
+    cap = f"max {PROTECTED_MAX_LOTS} lot(s) per trade, " if EXTRA_SIZE_CUTS else ""
     logger.info(
         f"PROFIT LOCK armed: realised ₹{_day_realised_pnl:,.0f} >= ₹{DAY_PROFIT_ARM_PNL:,} — "
-        f"max {PROTECTED_MAX_LOTS} lot(s) per trade, no pyramiding, day floor ₹{DAY_PROFIT_FLOOR:,}"
+        f"{cap}no pyramiding, day floor ₹{DAY_PROFIT_FLOOR:,}"
     )
     _post(
         f"🔒 *PROFIT LOCK ARMED*\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"Booked today: *{_fmt_pnl(_day_realised_pnl)}*  (arm level ₹{DAY_PROFIT_ARM_PNL:,})\n"
         f"For the rest of the day:\n"
-        f"• new trades capped at *{PROTECTED_MAX_LOTS} lots* (1 if 2 won't fit under the floor)\n"
+        + (f"• new trades capped at *{PROTECTED_MAX_LOTS} lot(s)* (fewer if that won't fit under the floor)\n" if EXTRA_SIZE_CUTS else "") +
         f"• no pyramiding\n"
         f"• everything closes if today's P&L falls to *₹{DAY_PROFIT_FLOOR:,}* — the stop-loss is the profit already banked"
     )
@@ -924,26 +924,23 @@ def _update_day_lock():
 
 
 def _protected_lots(requested_lots: int, sl_distance_pts: float) -> int:
-    """Lots allowed for a NEW trade. Normal mode: unchanged. Protected mode:
-    at most PROTECTED_MAX_LOTS, and reduced until the estimated loss at the SL
-    fits inside today's banked profit, but never below PROTECTED_MIN_LOTS (2 for
-    the owner: sizes are 2/4/6). At that minimum a stop-out can cost more than
-    was banked; the every-minute day floor still closes the trade at ₹0."""
+    """Lots allowed for a NEW trade with EXTRA_SIZE_CUTS. Normal mode: unchanged.
+    Protected mode: at most PROTECTED_MAX_LOTS, and reduced (down to 1) until the
+    estimated loss at the SL fits inside today's banked profit."""
     if not _day_profit_locked:
         return requested_lots
-    lots   = max(1, min(requested_lots, PROTECTED_MAX_LOTS))
-    least  = max(1, min(lots, PROTECTED_MIN_LOTS))
+    lots    = max(1, min(requested_lots, PROTECTED_MAX_LOTS))
     cushion = _day_realised_pnl - DAY_PROFIT_FLOOR
     loss_per_lot = max(sl_distance_pts, 1.0) * PROTECTED_DELTA_EST * NIFTY_LOT_SIZE
-    while lots > least and lots * loss_per_lot > cushion:
+    while lots > 1 and lots * loss_per_lot > cushion:
         lots -= 1
     return lots
 
 
 def _apply_late_entry_sizing(final, now: Optional[datetime] = None):
-    """New entries from LATE_ENTRY_HOUR:MIN onward are sized down: to LATE_ENTRY_LOTS lots when set (never more than the
-    signal asked for), else by LATE_ENTRY_SIZE_FACTOR (rounded down, minimum 1 lot). Mutates `final` so
-    the Telegram signal shows the size actually traded."""
+    """New entries from LATE_ENTRY_HOUR:MIN onward: LATE_RED_DAY_LOTS if the day isn't green; with EXTRA_SIZE_CUTS a
+    green day is also cut by LATE_ENTRY_SIZE_FACTOR (rounded down, minimum 1 lot). Mutates `final` so the Telegram
+    signal shows the size actually traded."""
     now = now or datetime.now()
     if final.action not in ("CALL_SELL", "PUT_SELL", "STRANGLE"):
         return final
@@ -951,7 +948,7 @@ def _apply_late_entry_sizing(final, now: Optional[datetime] = None):
         return final
     attr = "strangle_lots" if final.action == "STRANGLE" else "lots"
     cur  = getattr(final, attr)
-    new  = min(cur, LATE_ENTRY_LOTS) if LATE_ENTRY_LOTS > 0 else max(1, int(cur * LATE_ENTRY_SIZE_FACTOR))
+    new  = max(1, int(cur * LATE_ENTRY_SIZE_FACTOR)) if EXTRA_SIZE_CUTS else cur
     red  = _late_red_day(now)
     if red:
         new = min(new, LATE_RED_DAY_LOTS)
@@ -991,7 +988,7 @@ def _apply_loss_room_sizing(final, spot: float, pyramid_disabled: bool):
     """Once today has booked a loss, shrink a NEW trade until its estimated loss at the stop fits the room left under
     -DAILY_MAX_LOSS (mutates `final`); if not even 1 lot fits the trade is skipped (action becomes NO_SIGNAL). A trade
     that was cut may not pyramid. No-op on a flat or green day."""
-    if not LOSS_ROOM_SIZING or _day_realised_pnl >= 0 or final.action not in ("CALL_SELL", "PUT_SELL", "STRANGLE"):
+    if not EXTRA_SIZE_CUTS or _day_realised_pnl >= 0 or final.action not in ("CALL_SELL", "PUT_SELL", "STRANGLE"):
         return final, pyramid_disabled
     room    = DAILY_MAX_LOSS + _day_realised_pnl
     per_lot = max(_stop_distance(final, spot), 1.0) * PROTECTED_DELTA_EST * NIFTY_LOT_SIZE
@@ -1018,15 +1015,15 @@ def _apply_loss_room_sizing(final, spot: float, pyramid_disabled: bool):
 
 
 def _apply_profit_lock_sizing(final, spot: float, pyramid_disabled: bool):
-    """Shrink the signal's lot count in protected mode (mutates `final` so the
-    Telegram signal message shows the size that is really being traded) and
-    switch pyramiding off for the new trade. No-op in normal mode."""
+    """Protected mode: switch pyramiding off for the new trade and, with
+    EXTRA_SIZE_CUTS, shrink the signal's lot count (mutates `final` so the Telegram
+    signal message shows the size really traded). No-op in normal mode."""
     if not _day_profit_locked or final.action not in ("CALL_SELL", "PUT_SELL", "STRANGLE"):
         return final, pyramid_disabled
 
     attr = "strangle_lots" if final.action == "STRANGLE" else "lots"
     cur  = getattr(final, attr)
-    new  = _protected_lots(cur, _stop_distance(final, spot))
+    new  = _protected_lots(cur, _stop_distance(final, spot)) if EXTRA_SIZE_CUTS else cur
     if new != cur:
         setattr(final, attr, new)
         note = f"🔒 Profit-lock mode: sized {new} lot(s) instead of {cur} (day banked ₹{_day_realised_pnl:,.0f})"
@@ -3223,12 +3220,13 @@ def main():
     )
     logger.info(
         f"Guard: SL / day-floor / broker-reconcile check every {GUARD_INTERVAL_SECONDS}s while a trade is open; "
-        f"profit lock arms at ₹{DAY_PROFIT_ARM_PNL:,} banked (max {PROTECTED_MAX_LOTS} lots, floor ₹{DAY_PROFIT_FLOOR:,})"
+        f"profit lock arms at ₹{DAY_PROFIT_ARM_PNL:,} banked (floor ₹{DAY_PROFIT_FLOOR:,})"
     )
     logger.info(
-        f"Late-entry size cut: entries from {LATE_ENTRY_HOUR:02d}:{LATE_ENTRY_MIN:02d} are sized at "
-        + (f"{LATE_ENTRY_LOTS} lot(s)" if LATE_ENTRY_LOTS > 0 else f"{int(LATE_ENTRY_SIZE_FACTOR * 100)}% (min 1 lot)")
-        + (f"; {LATE_RED_DAY_LOTS} lot(s), no pyramiding, if the day isn't green by then" if LATE_RED_DAY_LOTS > 0 else "")
+        f"Entries from {LATE_ENTRY_HOUR:02d}:{LATE_ENTRY_MIN:02d}: "
+        + (f"{LATE_RED_DAY_LOTS} lot(s), no pyramiding, if the day isn't green by then" if LATE_RED_DAY_LOTS > 0 else "normal size")
+        + (f"; green days are cut to {int(LATE_ENTRY_SIZE_FACTOR * 100)}% (min 1 lot). Extra size cuts ON" if EXTRA_SIZE_CUTS
+           else "; full size otherwise. Extra size cuts off")
     )
 
     if SETTINGS is not None:

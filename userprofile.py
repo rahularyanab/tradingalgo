@@ -168,8 +168,8 @@ def build(data: dict, config_ns: dict, raw_text: str = "") -> Settings:
         "PROTECTED_MAX_LOTS": s.protected_max_lots,
         "PYRAMID_STEP_LOTS": s.step_lots,
         "PROFIT_BOOK_STEP_LOTS": s.step_lots,
-        "MARGIN_STEP_LOTS": 1, "MARGIN_FLOOR_LOTS": 1, "HEDGE_ADD_STEP_LOTS": 1, "PROTECTED_MIN_LOTS": 1,         # a profile instance steps down one lot at a time, to 1 lot
-        "LATE_ENTRY_LOTS": 0,                                  # ...and sizes late entries by LATE_ENTRY_SIZE_FACTOR
+        "MARGIN_STEP_LOTS": 1, "MARGIN_FLOOR_LOTS": 1, "HEDGE_ADD_STEP_LOTS": 1,                                  # a profile instance steps down one lot at a time, to 1 lot
+        "EXTRA_SIZE_CUTS": True,                               # ...and keeps the late-day, protected-mode and loss-room cuts
         **s.thresholds,
     }
     broker = str(data["broker"]["name"]).strip().lower()

@@ -123,8 +123,8 @@ MARGIN_PER_TIER    = 500_000
 MARGIN_TIER_MAX    = 4
 TIER_SCALED = (
     "LOTS_STRONG", "LOTS_MODERATE", "LOTS_STRANGLE", "MAX_LOTS_DIRECTIONAL", "MAX_LOTS_STRANGLE_LEG", "PYRAMID_STEP_LOTS",
-    "PROTECTED_MAX_LOTS", "PROTECTED_MIN_LOTS", "MARGIN_STEP_LOTS", "MARGIN_FLOOR_LOTS", "HEDGE_ADD_STEP_LOTS",
-    "LATE_ENTRY_LOTS", "LATE_RED_DAY_LOTS", "DAILY_MAX_LOSS", "PROFIT_LOCK_ARM_PNL", "STRANGLE_LOCK_ARM_PNL",
+    "MARGIN_STEP_LOTS", "MARGIN_FLOOR_LOTS", "HEDGE_ADD_STEP_LOTS",
+    "LATE_RED_DAY_LOTS", "DAILY_MAX_LOSS", "PROFIT_LOCK_ARM_PNL", "STRANGLE_LOCK_ARM_PNL",
     "PROFIT_BOOK_STEP1_PNL", "PROFIT_BOOK_STEP2_PNL", "PROFIT_BOOK_STEP_LOTS", "DAY_PROFIT_ARM_PNL",
 )
 
@@ -161,11 +161,13 @@ ENTRY_MARGIN_RETRY_SEC = 2      # their spacing, and the strangle's one pause
 # are untouched (so the per-lot track-record page, built from the journal, is NOT affected).
 PLAN_DAILY_STOP = {"standard": 5000, "small": 5000}      # ₹ per plan; {} switches it off
 
-# ── A day already in loss (3 Dec 2026) ─────────────────────────────
-# A trade opened with ₹386 left under -DAILY_MAX_LOSS was force-closed 10 minutes later. Once the day has booked a loss, a
-# new trade is cut until its estimated loss at the stop (stop distance x PROTECTED_DELTA_EST x lot size) fits the room left,
-# and skipped if not even 1 lot fits. The day's first trade and trades on a flat or green day are not affected.
-LOSS_ROOM_SIZING       = True
+# ── Size cuts beyond the signal's own lots ────────────────────────
+# Off for the owner's bot (Rahul 23 Dec 2026): it trades the public 3/2/1 plan's sizes (times the margin tier), so it takes
+# every signal at its full lots and relies on the daily loss limit. Profile instances turn it on (userprofile.py):
+#  - from LATE_ENTRY_HOUR, sizes are cut by LATE_ENTRY_SIZE_FACTOR even on a green day;
+#  - in protected mode new trades are capped at PROTECTED_MAX_LOTS and fitted under the day floor;
+#  - after a booked loss a new trade is cut, or skipped, to fit the room left under DAILY_MAX_LOSS.
+EXTRA_SIZE_CUTS        = False
 
 # ── Pyramiding (scale into strength, never into weakness) ─────────
 # Never applied on entry — only added on top of an already-profitable
@@ -197,16 +199,15 @@ STRANGLE_LOCK_ARM_PNL    = 1000  # ₹ strangle profit (both legs, incl. a leg a
 
 # ── Day-profit protection ──────────────────────────────────────────
 # Once the algo has BANKED this much realised profit today, the rest of the
-# day runs "protected": smaller size, no pyramiding, and the day's P&L
+# day runs "protected": no pyramiding (and smaller size with EXTRA_SIZE_CUTS), and the day's P&L
 # (realised + unrealised) is not allowed to fall below DAY_PROFIT_FLOOR —
 # i.e. the stop-loss on everything after that is simply the profit already
 # banked. Below the arm level nothing changes (normal sizing, normal
 # DAILY_MAX_LOSS). Latches for the rest of the day once armed.
 DAY_PROFIT_ARM_PNL  = 2500       # ₹ realised today that arms protected mode
 DAY_PROFIT_FLOOR    = 0          # ₹ protected mode: day P&L may not fall below this (0 = stay green)
-PROTECTED_MAX_LOTS  = 2          # protected mode: cap on lots for any NEW trade (reduced down to 1 until it fits
-                                  # under the floor — see _protected_lots in main.py)
-PROTECTED_MIN_LOTS  = 1            # ...but never below this (sizes are 1/2/3 per margin tier)
+PROTECTED_MAX_LOTS  = 2          # protected mode with EXTRA_SIZE_CUTS: cap on lots for any NEW trade (reduced down to 1
+                                  # until it fits under the floor — see _protected_lots in main.py)
 PROTECTED_DELTA_EST = 0.6        # rough option delta used to estimate the loss per lot at the SL
 
 # ── Telegram dashboard wording (display only — never affects entries or exits) ──
@@ -215,19 +216,16 @@ DASH_SL_WARN_PTS        = 30     # within this many spot points of the SL → "A
 DASH_SL_PROGRESS_WARN   = 0.5    # fraction of the entry→SL distance already travelled → "watch closely"
 DASH_SL_PROGRESS_RISK   = 0.7    # … → "AT RISK"
 
-# ── Late-day size cut ──────────────────────────────────────────────
-# History (99 live entries): trades opened from 14:00 had a median loss and a
-# profit factor under 0.5, while the day's money is made in the morning. New
-# entries at/after this time are sized down (3 lots -> 1, 2 lots -> 1; a
-# strangle's per-leg 2 -> 1). Signals and exits are unchanged.
+# ── Late in the day ───────────────────────────────────────────────
+# From this time, a day that has booked no profit trades minimum size (LATE_RED_DAY_LOTS, which the public plans follow).
+# With EXTRA_SIZE_CUTS a green day is also cut: History (99 live entries): trades opened from 14:00 had a median loss and
+# a profit factor under 0.5, while the day's money is made in the morning. Signals and exits are unchanged.
 LATE_ENTRY_HOUR        = 14
 LATE_ENTRY_MIN         = 0
-LATE_ENTRY_LOTS        = 1       # owner bot (2026-11-30): every new entry after the cut-off is this many lots (never more than the
-                                 # signal's). 0 = use the factor below instead — per-user profile instances do (userprofile.py).
-LATE_ENTRY_SIZE_FACTOR = 0.5     # fraction of the signal's lots, rounded down, never below 1 (only when LATE_ENTRY_LOTS = 0)
+LATE_ENTRY_SIZE_FACTOR = 0.5     # EXTRA_SIZE_CUTS: fraction of the signal's lots, rounded down, never below 1
 LATE_RED_DAY_LOTS      = 1       # Rahul 2026-11-30: if the day has booked no profit by the cut-off (realised P&L <= 0), every new
                                  # entry after it is this many lots, with no pyramiding — don't chase the day back in the last
-                                 # hours. 0 = off. Applies on top of the late cut above, on every instance.
+                                 # hours. 0 = off. On every instance.
 
 # ── Selling a hedge on the way out ────────────────────────────────
 # A hedge is sold only after its short's buy-back has FILLED. (30 Nov: sent 0.09 s after the buy-back, Zerodha still saw
