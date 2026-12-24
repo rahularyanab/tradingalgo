@@ -630,7 +630,7 @@ tg = FakeTG()
 check("photo draft: sendPhoto with the card and the post text as caption",
       xp.send_draft_photo(b"\x89PNG", "caption", http=tg).isdigit() and tg.calls[0][0].endswith("/sendPhoto")
       and tg.calls[0][1]["caption"] == "caption" and "photo" in tg.calls[0][2])
-# three versions of each closed-trade post: the same facts, different words
+# the lean plan (API mode) has three wordings of a closed-trade post: the same facts, different words
 F_ = xp.F
 def _pos(structure="CALL_SELL"):
     legs = [{"leg": "CE", "strike": 24500, "price": 100.0, "symbol": "S"}]
@@ -658,14 +658,6 @@ check("every ending, directional and strangle: 3 different wordings, same facts 
 check("the loss is not softened: a stop-loss version says stop-loss / stopped out and the minus figures",
       all(("Stop-loss" in v or "Stopped out" in v) and "−₹1,378" in v and "−10.6 pts" in v
           for v in xp.closed_variants(_exit("SL_HIT"), _pos(), -1378, 2, False)))
-vs = xp.closed_variants(_exit("TARGET"), _pos(), 1378, 2, False)
-tg = FakeTG()
-ok, retry, mid = xp.send_draft(vs[0], {}, None, variants=vs, http=tg)
-data = tg.calls[0][1]
-row = json.loads(data["reply_markup"])["inline_keyboard"][0]
-check("draft with versions: one message showing all three, three buttons, each opening X with its own version",
-      ok and all(f"Version {i}\n{v}" in data["text"] for i, v in enumerate(vs, 1)) and [b["text"] for b in row] == ["Post v1", "Post v2", "Post v3"]
-      and all(urllib.parse.unquote(b["url"].split("text=", 1)[1]) == v for b, v in zip(row, vs)), (data["text"][:80], row))
 # end to end: the poster in manual mode sends every closed trade (no cap of 4), through the default poster
 tg = FakeTG()
 real_requests = xp.requests
@@ -677,10 +669,14 @@ for i, hh in enumerate((10, 11, 12, 13, 14, 15)):
     at(2026, 12, 22, hh, 0); t = directional(6, strike=24500 + 50 * i); feed.trade_entry(t, 24300, strength="STRONG")
     xp.run_once({}, True, now=CLOCK[0])
     at(2026, 12, 22, hh, 20); feed.trade_exit(t, 70.0, 3000.0, "TARGET", 24250); xp.run_once({}, True, now=CLOCK[0])
-check("manual: all 6 closed trades are sent as drafts (the cap of 4 is an API-mode rule); entries are not",
-      len(tg.calls) == 6 and all(c[0].endswith("/sendMessage") for c in tg.calls), len(tg.calls))
-check("…each with three versions and three buttons", all("Version 3" in c[1]["text"] and len(json.loads(c[1]["reply_markup"])["inline_keyboard"][0]) == 3
-                                                          for c in tg.calls))
+sent_ = [c[1]["text"] for c in tg.calls]
+check("manual: every trade is drafted when it opens AND when it closes, with no cap of 4",
+      len(tg.calls) == 12 and all(c[0].endswith("/sendMessage") for c in tg.calls)
+      and all("NEW TRADE" in x for x in sent_[0::2]) and all("TRADE CLOSED" in x for x in sent_[1::2]),
+      [x[:30] for x in sent_])
+check("…one short text each, with one Post-on-X button",
+      all("Version" not in c[1]["text"] and len(json.loads(c[1]["reply_markup"])["inline_keyboard"][0]) == 1 for c in tg.calls))
+print("--- sample drafts ---", sent_[0], "---", sent_[1], "---", sep="\n")
 xp.requests = real_requests
 xp.ENV_FILE.write_text("X_LIVE=0\n"); xp.load_env()
 check("back to API mode when X_MODE is not manual", xp.MANUAL is False and xp._cap() == xp.DAILY_CAP)

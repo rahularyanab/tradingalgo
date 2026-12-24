@@ -41,6 +41,8 @@ Safe by default:
 MANUAL MODE (X_MODE=manual in x.env, since 2026-12-17): nothing is sent to the X API. Each post the plan
 would make goes to the owner's Telegram draft bot instead, as plain text with a "Post on X" button that opens
 X with the text filled in; Rahul reads it and presses Post himself (the day card arrives as a photo he attaches).
+A short draft goes out when a trade OPENS and when it closes (plus adds and part bookings), so he is reminded at the
+time (24 Dec 2026). That holds whatever POST_ENTRIES says: the lean one-post-per-trade plan is for API posting only.
 The draft bot's token and chat come from X_DRAFT_ENV (default /opt/market-news/tg.env). No daily cap in this
 mode — he chooses what to post.
 
@@ -278,8 +280,8 @@ def exit_text(ev: dict, result_rs: Optional[int], lots: int, late: bool) -> str:
 
 def closed_variants(ev: dict, pos: dict, result_rs: int, lots: int, late: bool) -> list:
     """Lean plan: the post for a trade, when it closes — what was sold, how it ended, the result at model
-    size. Three wordings of the SAME facts (strike, entry, exit, points, ₹, the 3/2/1 plan label, times):
-    in manual mode Rahul picks one (and edits it); the API mode posts the first. The wording follows how the
+    size. Three wordings of the SAME facts (strike, entry, exit, points, ₹, the 3/2/1 plan label, times);
+    API mode posts the first. Manual mode drafts entry_text / exit_text instead. The wording follows how the
     trade ended (target, profit lock, stop-loss, ...), so a post differs because the trade did."""
     strangle = pos.get("structure") == "STRANGLE"
     legs = pos["legs"]
@@ -547,18 +549,8 @@ def _draft_data(text: str, key: str) -> dict:
     return data
 
 
-def send_draft(text: str, creds: dict = None, quote_id: Optional[str] = None, variants: Optional[list] = None,
-               http=None) -> tuple[bool, bool, str]:
-    """Manual mode's poster: the text, as it would be posted, to the draft bot with a Post-on-X button.
-    With variants (several wordings of the same facts): all are shown, one button each; he picks and edits."""
-    if variants and len(variants) > 1:
-        body = "Pick one — the button opens X with that text; edit there if you like.\n\n" + "\n\n".join(
-            f"Version {i}\n{v}" for i, v in enumerate(variants, 1))
-        data = {"text": body, "disable_web_page_preview": "true"}
-        row = [{"text": f"Post v{i}", "url": u} for i, v in enumerate(variants, 1) if (u := intent_url(v))]
-        if row:
-            data["reply_markup"] = json.dumps({"inline_keyboard": [row]})
-        return _draft_call("sendMessage", data, http=http)
+def send_draft(text: str, creds: dict = None, quote_id: Optional[str] = None, http=None) -> tuple[bool, bool, str]:
+    """Manual mode's poster: the text, as it would be posted, to the draft bot with a Post-on-X button."""
     return _draft_call("sendMessage", {**_draft_data(text, "text"), "disable_web_page_preview": "true"}, http=http)
 
 
@@ -661,8 +653,7 @@ class _Retry(Exception):
     pass
 
 
-def _send(text: str, cur: dict, creds: dict, live: bool, poster, tag: str, quote_id: Optional[str] = None,
-          variants: Optional[list] = None):
+def _send(text: str, cur: dict, creds: dict, live: bool, poster, tag: str, quote_id: Optional[str] = None):
     """Post (or dry-run) one text, quoting quote_id if given. Returns the new post's id (live), a
     "dry-…" id (dry run) — both truthy — or False when permanently skipped.
     Raises _Retry for a temporary failure (nothing is counted or advanced)."""
@@ -673,10 +664,7 @@ def _send(text: str, cur: dict, creds: dict, live: bool, poster, tag: str, quote
     if quote_id and not str(quote_id).isdigit():
         quote_id = None                                  # a dry-run id (mode switched mid-trade): nothing to quote
     if live:
-        if variants and MANUAL:                          # manual mode: three wordings to pick from
-            ok, retryable, detail = poster(text, creds, quote_id, variants=variants)
-        else:
-            ok, retryable, detail = poster(text, creds, quote_id) if quote_id else poster(text, creds)
+        ok, retryable, detail = poster(text, creds, quote_id) if quote_id else poster(text, creds)
         if not ok and retryable:
             logger.warning(f"{tag}: will retry — {detail}")
             raise _Retry()
@@ -722,6 +710,7 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
     today_event = ts.date() == now.date() and is_market_day(now.date(), holidays)
     age = (now - ts).total_seconds() - DELAY_MIN * 60      # lateness beyond the planned delay
     tag = f"seq {ev['seq']} {t}"
+    entries = POST_ENTRIES or MANUAL                       # manual mode drafts a trade when it opens too
 
     if t == "ENTRY":
         book[pid or "?"] = {**F.new_position(ev), "announced": False}
@@ -729,7 +718,7 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
             day["stopped"] = True
         if F.is_stopped(book[pid or "?"], "standard"):
             return                                            # the daily stop fired: the plan sits this one out
-        if not POST_ENTRIES:
+        if not entries:
             return                                            # lean plan: one post when the trade closes
         # room for this entry AND its later exit, on top of the reserve
         if today_event and _room(cur, extra_reserved=1):
@@ -754,7 +743,7 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
         if not today_event:
             return
         day["stopped"] = True
-        announced = bool(ev.get("legs") and (pos.get("announced") or not POST_ENTRIES))
+        announced = bool(ev.get("legs") and (pos.get("announced") or not entries))
         if announced:
             pos["announced"] = False                          # this is its exit: nothing more to post for it
         if announced or (not ev.get("legs") and _room(cur)):
@@ -800,12 +789,11 @@ def _handle(ev: dict, cur: dict, now: datetime, holidays: set, creds, live, post
         if today_event and result_rs is not None and not (pos and "sizes" in pos and F.is_skipped(pos, "standard")):
             day["trades"].append(result_rs)
         announced = bool(pos and pos.get("announced"))
-        lean_post = (not POST_ENTRIES and today_event and result_rs is not None and pos is not None and "sizes" in pos
+        lean_post = (not entries and today_event and result_rs is not None and pos is not None and "sizes" in pos
                      and not F.is_skipped(pos, "standard") and not F.is_stopped(pos, "standard"))
         book.pop(pid, None)
         if lean_post:
-            variants = closed_variants(ev, pos, result_rs, lots, age > LATE_AFTER)
-            if _send(variants[0], cur, creds, live, poster, tag, variants=variants):
+            if _send(closed_text(ev, pos, result_rs, lots, age > LATE_AFTER), cur, creds, live, poster, tag):
                 day["last_trade_post"] = ts.isoformat()
                 day["trade_posts"] = day.get("trade_posts", 0) + 1
             return
