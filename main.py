@@ -1051,6 +1051,7 @@ def _floor_breach_decision(total_today: float, unrealised_now: float) -> Managem
 
 
 _STATE_FILE = _paths.STATE_FILE
+_restore_due = False      # an open trade is on file but could not be checked with the broker yet
 
 
 def _save_state():
@@ -1060,6 +1061,8 @@ def _save_state():
     from whatever happens to be open in the Kite account, since that can't
     be told apart from a position placed manually in the same account.
     """
+    if _restore_due:
+        return                                  # the trade on file is not back in memory yet: never overwrite it
     trade = monitor.trade
     state = {
         "date": datetime.now().strftime("%Y-%m-%d"), "trade": None, "strangle_legs": None,
@@ -1126,6 +1129,13 @@ def _save_state():
         logger.error(f"Failed to save trade state: {e}")
 
 
+def _restored() -> bool:
+    """False while an open trade is on file but could not be checked after a restart (not logged in, no connection). Tries again."""
+    if _restore_due:
+        _restore_positions_from_kite()
+    return not _restore_due
+
+
 def _restore_positions_from_kite():
     """
     On startup, restore the algo's own trade ONLY from what this process
@@ -1134,7 +1144,9 @@ def _restore_positions_from_kite():
     manually in the same account. Cross-checks against live positions so a
     stale/closed trade doesn't get resurrected.
     """
-    global strangle_legs, _day_realised_pnl, _day_profit_locked, _day_pnl_reset_date, _size_date
+    global strangle_legs, _day_realised_pnl, _day_profit_locked, _day_pnl_reset_date, _size_date, _restore_due
+
+    asked_before, _restore_due = _restore_due, False
 
     if not _STATE_FILE.exists():
         logger.info("No persisted trade state — starting flat.")
@@ -1171,21 +1183,28 @@ def _restore_positions_from_kite():
     # meant to survive day rollovers, so the calendar date alone must never
     # discard one — only the live-position check below decides that.
 
+    # The option(s) SOLD decide, as in _reconcile_open_trade: while any is still short, or its order still waiting, the trade is
+    # kept and that check sorts out the rest. A strangle may have one side closed already: only the open side counts.
+    legs = state.get("strangle_legs") if t["action"] == "STRANGLE" else None
+    sides = [s for s in ("ce", "pe") if legs.get(f"{s}_active", True)] if legs else []
+    sold = [legs[f"{s}_symbol"] for s in sides] if legs else t["symbol"].split(" + ")
+    hedges = [legs.get(f"hedge_{s}_symbol") for s in sides] if legs else [t.get("hedge_symbol")]
+
     try:
         kite = _get_kite()
-        live_symbols = {p['tradingsymbol'] for p in kite.positions()['net'] if p.get('quantity', 0) != 0}
+        live = {p["tradingsymbol"]: p.get("quantity", 0) for p in kite.positions()["net"]}
+        resting = set()                         # orders still waiting to fill: only matters when something is not there
+        if any(live.get(x, 0) >= 0 for x in sold) or any(h and live.get(h, 0) <= 0 for h in hedges):
+            resting = {o.get("tradingsymbol") for o in kite.orders() if o.get("status") in ("OPEN", "TRIGGER PENDING", "AMO REQ RECEIVED")}
     except Exception as e:
         logger.error(f"Could not verify persisted trade against live positions: {e}")
+        _restore_due = True                     # tried again every minute, and before any scan does anything
+        if not asked_before:
+            send_error_alert(f"Restarted with a trade open ({t['action'].replace('_', ' ')} {t['strike']}), but its position could not be "
+                             "checked. The bot tries again every minute. Until then nothing watches the stop-loss — please check your broker app.")
         return
 
-    symbols_to_check = t["symbol"].split(" + ") if t["action"] == "STRANGLE" else [t["symbol"]]
-    if t.get("hedge_symbol"):
-        symbols_to_check.append(t["hedge_symbol"])
-    sl_check = state.get("strangle_legs")
-    if sl_check:
-        symbols_to_check += [s for s in (sl_check.get("hedge_ce_symbol"), sl_check.get("hedge_pe_symbol")) if s]
-
-    missing = [s for s in symbols_to_check if s not in live_symbols]
+    missing = [] if any(live.get(s, 0) < 0 or s in resting for s in sold) else sold
     if missing:
         logger.warning(
             f"Persisted trade {t['action']} {t['strike']} no longer found live "
@@ -1200,6 +1219,17 @@ def _restore_positions_from_kite():
             f"_Treating as already closed. Starting flat — please verify manually._"
         )
         return
+
+    # A hedge that is gone must be forgotten: selling it at the exit would open a new short.
+    gone = []
+    for d, pre in [(legs, f"hedge_{s}_") for s in sides] or [(t, "hedge_")]:
+        h = d.get(f"{pre}symbol")
+        if h and live.get(h, 0) <= 0 and h not in resting:
+            gone.append(h)
+            d.update({f"{pre}symbol": None, f"{pre}strike": None, f"{pre}entry_premium": None, f"{pre}qty": 0})
+    if gone:
+        send_error_alert(f"After the restart the hedge {', '.join(gone)} is not at the broker. The bot still looks after the sold option, "
+                         "but without a hedge. Please check your positions.")
 
     monitor.set_trade(TradeState(
         action                 = t["action"],
@@ -2293,6 +2323,8 @@ def guard_check():
     directional trade. Cheap calls only; the heavy exit path (the same code the
     scans use) runs only when a trigger actually fires.
     """
+    if _restore_due and _is_market_open():
+        _restored()
     trade = monitor.trade
     if trade is None or not _is_market_open():
         return
@@ -2928,6 +2960,8 @@ def run_scan():
 
     try:
         kite = _get_kite()
+        if not _restored():
+            return
         _size_for_today(kite)
 
         df   = fetch_nifty_candles(kite)
@@ -3201,14 +3235,14 @@ def run_scan():
             send_signal(final, observation=True)
             _feed.scan_result(final, spot)       # the 9:15 scan is posted publicly ("trades start at 10:00")
 
-        _save_state()
-
     except FileNotFoundError as e:
         logger.error(str(e))
         sys.exit(1)
     except Exception as e:
         logger.exception(f"Scan error: {e}")
         send_error_alert(str(e))
+    finally:
+        _save_state()                           # however the scan ended, what happened today must survive a restart
 
 
 def main():
