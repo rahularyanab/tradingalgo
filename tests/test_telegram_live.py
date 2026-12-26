@@ -240,7 +240,7 @@ c = T.charges_for(F.new_position({"legs": [{"leg": "CE", "strike": 26000, "price
                                   "strength": "STRONG", "structure": "CALL_SELL",
                                   "hedge": {"strike": 27050, "symbol": "H", "price": 5.0}}), 3)
 check("charges: 4 orders, ₹80 brokerage, STT on sells only", c["orders"] == 4 and c["brokerage"] == 80
-      and abs(c["stt"] - (150 + 5) * 195 * 0.001) < 1e-6, c)
+      and abs(c["stt"] - (150 + 5) * 195 * 0.0015) < 1e-6, c)
 check("charges reply shows the total as an estimate", f"Total ≈ ₹{c['total']:,.0f}" in txt and "Estimate" in txt, txt)
 txt, _ = T.reply_for("🔔 Alerts", "333", "Meera", {})
 check("alerts toggle off", "off" in txt and T.load_subs()["333"]["alerts"] is False)

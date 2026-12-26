@@ -58,7 +58,7 @@ PLAN_LABEL = {"standard": "Standard · 3/2/1 lots", "small": "Small · 1 lot"}
 # Approximate Zerodha F&O option charges (rates as of 2025). Shown as an estimate, never as exact.
 CHARGES = {
     "brokerage_per_order": 20.0,        # flat per executed order
-    "stt_sell": 0.001,                  # 0.1% of premium, sell side
+    "stt_sell": 0.0015,                 # 0.15% of premium, sell side (since 1 Apr 2026)
     "exchange": 0.0003503,              # NSE options, on premium turnover
     "sebi_per_crore": 10.0,
     "stamp_buy": 0.00003,               # 0.003%, buy side
